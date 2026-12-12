@@ -32,16 +32,16 @@ Assumptions that are not documented, only observed to work with this ntdll: `NtW
 
 `smss.exe` now runs ~563k instructions: its thread pool worker threads start and run smss code, it reads the registry, creates and maps a section and two events, and stops at **`NtCreateUserProcess`** (called from `RtlCreateUserProcess`, to start the next session-manager child). Other calls it makes that are answered "not implemented" or an error in `-k` mode and may matter next: `NtQuerySystemInformation` class `0x8a`, `NtQueryInformationProcess` class `0x17`, `NtOpenThreadToken`/`NtOpenProcessToken` (no token). `NtSerializeBoot` and `NtSetSystemInformation` are accepted and ignored.
 
-## Work loop (the real files are only on the maintainer's Mac)
+## Work loop (cloud first, see `AGENTS.md`)
 
-Preferred: run the session locally on the Mac (Claude Code in the repo folder), so the real ntdll can be run and the loop is edit, `make`, run, no tarballs. The steps below are the fallback for a cloud session, which cannot reach the Mac.
+Edit, test and review in a cloud session. Only the run against the real ntdll happens on the maintainer's Mac, because the firmware files never leave it. Services live in `impls[]` in `nt-boot.c`; interpreter gaps are reported with the instruction bytes at `pc`.
 
-1. Edit and test in the cloud: `make -C spikes/m1-boot test` (fake ntdll, no firmware), `scripts/ci.sh`.
-2. Commit, push to the PR branch, build a tarball: `git archive --format=tar.gz -o spikes/m1-boot/build/nt-boot-srcN.tar.gz HEAD spikes/m1-boot spikes/m0-translator spikes/m0-pe`, send it with SendUserFile.
-3. The maintainer (macOS Terminal) extracts it to a new folder, then `make build/nt-boot` and `build/nt-boot -k <folder with ntdll.dll and smss.exe> smss.exe 2>&1 | tail -80`, and pastes the text output (never the binaries).
-4. Read the report, implement what is missing, repeat. Services live in `impls[]` in `nt-boot.c`; interpreter gaps are reported with the instruction bytes at `pc`.
+1. Cloud: edit and test with `make -C spikes/m1-boot test` (fake ntdll, no firmware) and `scripts/ci.sh`.
+2. Cloud: commit, push to the branch, build a tarball: `git archive --format=tar.gz -o spikes/m1-boot/build/nt-boot-srcN.tar.gz HEAD spikes/m1-boot spikes/m0-translator spikes/m0-pe`, send it with SendUserFile.
+3. Mac (macOS Terminal): extract to a new folder, then `make build/nt-boot` and `build/nt-boot -k <folder with the extracted files> smss.exe 2>&1 | tail -80`, and paste the text output (never the binaries).
+4. Cloud: read the report, implement what is missing, repeat.
 
-Send whole tarballs, not single files: copying single files between the chat and the Mac failed before. Always give a fresh folder name (`rm -rf srcN && mkdir srcN`).
+Send whole tarballs, not single files: copying single files between the chat and the Mac failed before. Always give a fresh folder name (`rm -rf srcN && mkdir srcN`). A local session on the Mac is an option for long runs of iterations, not the default.
 
 ## Next steps (plan.md M1)
 
