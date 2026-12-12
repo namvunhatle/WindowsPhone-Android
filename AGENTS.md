@@ -28,6 +28,10 @@ The master session plans, writes the brief and reviews; the worker (`ocgo-worker
 - **Conflict rule.** `spikes/m1-boot/nt-boot.c` is the hot spot: one active branch edits it at a time. Parallel jobs go to disjoint files (`spikes/m0-*`, `scripts/`, `docs/`, `spikes/m1-boot/test/`).
 - **Clean up.** `git worktree remove <path>` once the branch merges; `git worktree list` shows the worker's run worktrees.
 
+## Unattended runs (optional)
+
+`scripts/auto-loop.sh` runs rounds of a headless Claude Code session on the Mac, each starting from `docs/handoff-m1.md`. With `AUTO_MERGE=1` it squash-merges PRs from `claude/auto-*` branches whose diff is only under `spikes/` and `docs/` and whose checks pass; everything else stays open for review. Stop it with `touch ~/auto-loop-logs/STOP`. `scripts/ci.sh` rejects pasted byte dumps and instruction traces of firmware code, which keeps the clean-room rule even when nobody reviews the diff. Read the header of the script before using it: the session runs without permission prompts.
+
 ## Hard rules
 
 - Firmware, extracted DLLs/EXEs and registry hives stay on the maintainer's machine. Never commit them, upload them or put them in a cloud environment (`scripts/ci.sh` rejects them).
