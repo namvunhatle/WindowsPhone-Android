@@ -50,6 +50,9 @@
 #define STATUS_INVALID_HANDLE 0xC0000008u
 #define STATUS_NOT_IMPLEMENTED 0xC0000002u
 #define STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034u
+#define SVC_BLOCKED 0xfffffffdu     // result marker: the calling thread blocked, its r0 is written by whoever wakes it
+#define STATUS_ALERTED 0x101u
+#define STATUS_TIMEOUT 0x102u
 
 typedef struct {
     char name[64];
@@ -62,15 +65,31 @@ typedef struct kernel kernel;
 typedef uint32_t (*svc_fn)(kernel *);
 typedef struct { const char *name; svc_fn fn; } svc_impl;
 
-struct kernel {
-    thumb_cpu cpu;
-    const char *dir;
+// A process is one address space: its own 2 GiB guest memory, heap cursor and loaded images. Threads
+// share a process; the kernel switches K.cpu.mem when it switches threads.
+#define MAX_PROC 8
+#define MAX_THREADS 64
+
+typedef struct {
+    uint8_t *mem;
+    uint32_t pid, heap_next, image_base;
     module mods[MAX_MODULES];
     int nmods;
+    int obj;                 // process object index
+    int exited;
+    uint32_t exit_status;
+} process;
+
+static process procs[MAX_PROC];
+static int nprocs, curproc;
+static uint32_t next_tid = 0x108;   // process and thread ids share one counter, as on Windows (process 0x100 / thread 0x104 exist)
+
+typedef struct kernel {
+    thumb_cpu cpu;
+    const char *dir;
     symbol *syms;       // named exports of ntdll, for symbolizing addresses
     size_t nsyms, capsyms;
     const char *svc_name[MAX_SVC];
-    uint32_t heap_next;
     int trace, keep_going, exited, status;
     uint64_t itrace_from, itrace_to;  // -i from,to: trace instructions in that count range
     uint32_t watch;     // -w addr: report every change of the 32-bit word there
@@ -78,9 +97,11 @@ struct kernel {
     uint32_t ntdll_base, rtl_start, ldr_init;   // for starting new threads
     struct { uint32_t num, a[4], result, lr; } ring[48];
     unsigned ring_n;
-};
+} kernel;
 
 static kernel K;
+
+static process *curp(void) { return &procs[curproc]; }
 
 static int die(const char *what, const char *detail)
 {
@@ -90,6 +111,7 @@ static int die(const char *what, const char *detail)
 
 static int in_guest(uint64_t a, uint64_t n) { return a + n <= GUEST_SIZE; }
 static uint32_t rd32(uint32_t a) { uint32_t v = 0; if (in_guest(a, 4)) memcpy(&v, K.cpu.mem + a, 4); return v; }
+static uint16_t rd16(uint32_t a) { uint16_t v = 0; if (in_guest(a, 2)) memcpy(&v, K.cpu.mem + a, 2); return v; }
 static void wr32(uint32_t a, uint32_t v) { if (in_guest(a, 4)) memcpy(K.cpu.mem + a, &v, 4); }
 static void wr16(uint32_t a, uint16_t v) { if (in_guest(a, 2)) memcpy(K.cpu.mem + a, &v, 2); }
 
@@ -120,35 +142,40 @@ static void put_ustr(uint32_t at, const char *s)
     wr32(at + 4, put_wstr(s));
 }
 
-static void build_kuser(void)
+// The same as wr32/wr16 but for a named address space (used to build a child process while the caller runs).
+static void mem_wr32(uint8_t *mem, uint32_t a, uint32_t v) { if (in_guest(a, 4)) memcpy(mem + a, &v, 4); }
+static void mem_wr16(uint8_t *mem, uint32_t a, uint16_t v) { if (in_guest(a, 2)) memcpy(mem + a, &v, 2); }
+
+static void build_kuser_mem(uint8_t *mem)
 {
-    uint8_t *k = K.cpu.mem + KUSER;
     struct timespec ts;
     uint64_t t;
     const char *root = "C:\\Windows";
 
     clock_gettime(CLOCK_REALTIME, &ts);
     t = ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull;
-    wr32(KUSER + 0x04, 0x0fa00000);                       // TickCountMultiplier
-    wr32(KUSER + 0x14, (uint32_t)t);                       // SystemTime
-    wr32(KUSER + 0x18, (uint32_t)(t >> 32));
-    wr32(KUSER + 0x1c, (uint32_t)(t >> 32));
-    wr16(KUSER + 0x2c, 0x01c4);                            // ImageNumberLow, High: ARMNT
-    wr16(KUSER + 0x2e, 0x01c4);
-    for (size_t i = 0; root[i]; i++) wr16(KUSER + 0x30 + 2 * (uint32_t)i, (uint16_t)root[i]);
-    wr32(KUSER + 0x260, 10586);                            // NtBuildNumber
-    wr32(KUSER + 0x264, 1);                                // NtProductType
-    k[0x268] = 1;                                          // ProductTypeIsValid
-    wr16(KUSER + 0x26a, 5);                                // NativeProcessorArchitecture: ARM
-    wr32(KUSER + 0x26c, 10);                               // NtMajorVersion
-    wr32(KUSER + 0x270, 0);                                // NtMinorVersion
+    mem_wr32(mem, KUSER + 0x04, 0x0fa00000);              // TickCountMultiplier
+    mem_wr32(mem, KUSER + 0x14, (uint32_t)t);              // SystemTime
+    mem_wr32(mem, KUSER + 0x18, (uint32_t)(t >> 32));
+    mem_wr32(mem, KUSER + 0x1c, (uint32_t)(t >> 32));
+    mem_wr16(mem, KUSER + 0x2c, 0x01c4);                   // ImageNumberLow, High: ARMNT
+    mem_wr16(mem, KUSER + 0x2e, 0x01c4);
+    for (size_t i = 0; root[i]; i++) mem_wr16(mem, KUSER + 0x30 + 2 * (uint32_t)i, (uint16_t)root[i]);
+    mem_wr32(mem, KUSER + 0x260, 10586);                   // NtBuildNumber
+    mem_wr32(mem, KUSER + 0x264, 1);                       // NtProductType
+    mem[KUSER + 0x268] = 1;                                // ProductTypeIsValid
+    mem_wr16(mem, KUSER + 0x26a, 5);                       // NativeProcessorArchitecture: ARM
+    mem_wr32(mem, KUSER + 0x26c, 10);                      // NtMajorVersion
+    mem_wr32(mem, KUSER + 0x270, 0);                       // NtMinorVersion
 }
+
+static void build_kuser(void) { build_kuser_mem(K.cpu.mem); }
 
 static uint8_t *slurp(const char *path, size_t *len);
 
 // The kernel maps the NLS tables into every process and points the PEB at them. They come from the same
 // folder as ntdll.dll (extracted from the firmware); without them ntdll converts every string to zeros.
-static void load_nls(uint32_t peb_off, uint32_t at, const char *file)
+static void load_nls_mem(uint8_t *mem, uint32_t peb_off, uint32_t at, const char *file)
 {
     char path[512];
     size_t len;
@@ -157,8 +184,25 @@ static void load_nls(uint32_t peb_off, uint32_t at, const char *file)
     snprintf(path, sizeof path, "%s/%s", K.dir, file);
     b = slurp(path, &len);
     if (!b) { fprintf(stderr, "nt-boot: warning: %s not found next to ntdll.dll, strings will not convert\n", file); return; }
-    if (in_guest(at, len)) { memcpy(K.cpu.mem + at, b, len); wr32(PEB + peb_off, at); }
+    if (in_guest(at, len)) { memcpy(mem + at, b, len); mem_wr32(mem, PEB + peb_off, at); }
     free(b);
+}
+
+// The parts of the PEB every process gets: versions, processors, NLS. The loader fills in the rest.
+static void build_peb_mem(uint8_t *mem, uint32_t image_base)
+{
+    memset(mem + PEB, 0, 0x1000);
+    mem_wr32(mem, PEB + 0x02, 0);                          // BeingDebugged
+    mem_wr32(mem, PEB + 0x08, image_base);                 // ImageBaseAddress
+    mem_wr32(mem, PEB + 0x10, PARAMS);                     // ProcessParameters
+    mem_wr32(mem, PEB + 0xa4, 10);                         // OSMajorVersion
+    mem_wr32(mem, PEB + 0xa8, 0);                          // OSMinorVersion
+    mem_wr16(mem, PEB + 0xac, 10586);                      // OSBuildNumber
+    mem_wr32(mem, PEB + 0xb0, 2);                          // OSPlatformId: NT
+    mem_wr32(mem, PEB + 0x64, 1);                          // NumberOfProcessors
+    load_nls_mem(mem, 0x58, 0x7ff80000u, "c_1252.nls");    // AnsiCodePageData
+    load_nls_mem(mem, 0x5c, 0x7ff90000u, "c_437.nls");     // OemCodePageData
+    load_nls_mem(mem, 0x60, 0x7ffa0000u, "l_intl.nls");    // UnicodeCaseTableData
 }
 
 static void build_process(const char *image_path, uint32_t exe_base, uint32_t ntdll_base)
@@ -173,7 +217,8 @@ static void build_process(const char *image_path, uint32_t exe_base, uint32_t nt
     wr16(env + 2 * (uint32_t)sizeof env_block, 0);
     params_next = env + 2 * (uint32_t)sizeof env_block + 4;
 
-    wr32(p + 0x04, 0x2c0);                                 // Length (not exact; see Flags)
+    wr32(p + 0x00, 0);                                     // MaximumLength (RtlNormalizeProcessParams reads this)
+    wr32(p + 0x04, 0);                                     // Length
     wr32(p + 0x08, 1);                                     // Flags: RTL_USER_PROC_PARAMS_NORMALIZED
     put_ustr(p + 0x24, "C:\\Windows\\System32\\");         // CurrentDirectory.DosPath
     put_ustr(p + 0x30, "C:\\Windows\\System32");           // DllPath
@@ -181,23 +226,18 @@ static void build_process(const char *image_path, uint32_t exe_base, uint32_t nt
     put_ustr(p + 0x40, image_path);                        // CommandLine
     wr32(p + 0x48, env);                                   // Environment
 
-    wr32(PEB + 0x02, 0);                                   // BeingDebugged
-    wr32(PEB + 0x08, exe_base);                            // ImageBaseAddress
-    wr32(PEB + 0x10, PARAMS);                              // ProcessParameters
-    wr32(PEB + 0xa4, 10);                                  // OSMajorVersion
-    wr32(PEB + 0xa8, 0);                                   // OSMinorVersion
-    wr16(PEB + 0xac, 10586);                               // OSBuildNumber
-    wr32(PEB + 0xb0, 2);                                   // OSPlatformId: NT
-    wr32(PEB + 0x64, 1);                                   // NumberOfProcessors
-    load_nls(0x58, 0x7ff80000u, "c_1252.nls");             // AnsiCodePageData
-    load_nls(0x5c, 0x7ff90000u, "c_437.nls");              // OemCodePageData
-    load_nls(0x60, 0x7ffa0000u, "l_intl.nls");             // UnicodeCaseTableData
+    // The block includes the header, the gap before it and every string: RtlNormalizeProcessParams copies
+    // MaximumLength bytes and rebases the pointers that fall inside.
+    wr32(p + 0x00, params_next - PARAMS);
+    wr32(p + 0x04, params_next - PARAMS);
+
+    build_peb_mem(K.cpu.mem, exe_base);
 
     wr32(TEB + 0x04, STACK_BASE);                          // NtTib.StackBase
     wr32(TEB + 0x08, STACK_LIMIT);                         // NtTib.StackLimit
     wr32(TEB + 0x18, TEB);                                 // NtTib.Self
-    wr32(TEB + 0x20, 0x100);                               // ClientId.UniqueProcess
-    wr32(TEB + 0x24, 0x104);                               // ClientId.UniqueThread
+    wr32(TEB + 0x20, procs[0].pid);                        // ClientId.UniqueProcess
+    wr32(TEB + 0x24, procs[0].pid + 4);                    // ClientId.UniqueThread
     wr32(TEB + 0x30, PEB);                                 // ProcessEnvironmentBlock
     K.cpu.tpidrurw = TEB;
     K.cpu.tpidruro = TEB;
@@ -222,49 +262,61 @@ static uint8_t *slurp(const char *path, size_t *len)
     return b;
 }
 
-static module *find_module(const char *name)
+static module *find_module_in(process *p, const char *name)
 {
-    for (int i = 0; i < K.nmods; i++)
-        if (strcasecmp(K.mods[i].name, name) == 0) return &K.mods[i];
+    for (int i = 0; i < p->nmods; i++)
+        if (strcasecmp(p->mods[i].name, name) == 0) return &p->mods[i];
     return NULL;
 }
 
 static int resolve_import(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr)
 {
-    module *m = find_module(dll);
+    process *p = ctx;
+    module *m = find_module_in(p, dll);
 
-    (void)ctx;
     if (!m || !name) {
         fprintf(stderr, "nt-boot: unresolved import %s!%s (ordinal %u)\n", dll, name ? name : "?", ordinal);
         return 1;
     }
-    *addr = pe_export(K.cpu.mem + m->base, m->size, m->base, name);
+    *addr = pe_export(p->mem + m->base, m->size, m->base, name);
     if (!*addr) fprintf(stderr, "nt-boot: unresolved import %s!%s\n", dll, name);
     return *addr == 0;
 }
 
-static int load_image(const char *name, const char *path)
+// Map `path` into `p` at its preferred base. A process may map the same file at the same base as another
+// process: the images are separate copies, as the kernel's section views are.
+static int load_image_into(process *p, const char *name, const char *path)
 {
     struct pe_info info;
     size_t len;
     uint8_t *file = slurp(path, &len);
-    module *m = &K.mods[K.nmods];
+    module *m = &p->mods[p->nmods];
     int rc;
 
     if (!file) return die(path, strerror(errno));
-    if (K.nmods == MAX_MODULES) return die(path, "too many modules");
+    if (p->nmods == MAX_MODULES) return die(path, "too many modules");
     if (pe_probe(file, len, &info) != PE_OK) return die(path, "not a valid ARMNT PE");
     if (!in_guest(info.image_base, info.size_of_image)) return die(path, "image base outside guest memory");
+    for (int i = 0; i < p->nmods; i++) {
+        const module *o = &p->mods[i];
+
+        if (info.image_base < o->base + o->size && o->base < info.image_base + info.size_of_image) {
+            fprintf(stderr, "nt-boot: %s at %#x overlaps %s in process %#x\n", name, info.image_base, o->name, p->pid);
+            return 0xC0000018u;                            // STATUS_CONFLICTING_ADDRESSES
+        }
+    }
     snprintf(m->name, sizeof m->name, "%s", name);
     m->base = info.image_base;
     m->size = info.size_of_image;
     m->entry = info.entry_rva ? m->base + info.entry_rva : 0;
-    K.nmods++;
-    rc = pe_map(file, len, K.cpu.mem + m->base, m->size, m->base, resolve_import, NULL);
+    p->nmods++;
+    rc = pe_map(file, len, p->mem + m->base, m->size, m->base, resolve_import, p);
     free(file);
     if (rc != PE_OK) { char b[40]; snprintf(b, sizeof b, "pe_map status %d", rc); return die(path, b); }
     return 0;
 }
+
+static int load_image(const char *name, const char *path) { return load_image_into(&procs[0], name, path); }
 
 static void add_symbol(void *ctx, const char *name, uint32_t addr)
 {
@@ -297,24 +349,33 @@ static int learn_services(const module *ntdll)
     return learned;
 }
 
+static const module *module_of(uint32_t a)
+{
+    const module *found = NULL;
+
+    for (int pass = 0; pass < 2 && !found; pass++)
+        for (int pi = 0; pi < nprocs && !found; pi++) {
+            if ((pi == curproc) != (pass == 0)) continue;
+            for (int i = 0; i < procs[pi].nmods; i++) {
+                const module *m = &procs[pi].mods[i];
+
+                if (a >= m->base && a < m->base + m->size) { found = m; break; }
+            }
+        }
+    return found;
+}
+
 static const char *symbolize(uint32_t a, char *buf, size_t n)
 {
+    const module *m = module_of(a);
     const symbol *best = NULL;
 
-    for (int i = 0; i < K.nmods; i++) {
-        const module *m = &K.mods[i];
-
-        if (a < m->base || a >= m->base + m->size) continue;
-        if (i == 0 || strcasecmp(m->name, "ntdll.dll") == 0)
-            for (size_t j = 0; j < K.nsyms; j++)
-                if (K.syms[j].addr <= a && (!best || K.syms[j].addr > best->addr) && strcasecmp(m->name, "ntdll.dll") == 0) best = &K.syms[j];
-        if (best && strcasecmp(m->name, "ntdll.dll") == 0)
-            snprintf(buf, n, "%s!%s+0x%x", m->name, best->name, a - best->addr);
-        else
-            snprintf(buf, n, "%s+0x%x", m->name, a - m->base);
-        return buf;
-    }
-    snprintf(buf, n, "0x%08x", a);
+    if (!m) { snprintf(buf, n, "0x%08x", a); return buf; }
+    if (strcasecmp(m->name, "ntdll.dll") == 0)
+        for (size_t j = 0; j < K.nsyms; j++)
+            if (K.syms[j].addr <= a && (!best || K.syms[j].addr > best->addr)) best = &K.syms[j];
+    if (best) snprintf(buf, n, "%s!%s+0x%x", m->name, best->name, a - best->addr);
+    else snprintf(buf, n, "%s+0x%x", m->name, a - m->base);
     return buf;
 }
 
@@ -343,7 +404,7 @@ static void dump_ring(void)
 // A small object namespace: directories, events, symbolic links and ports, found by full path
 // (case-insensitive), and a handle table pointing into it. Files, sections and registry keys come later.
 
-enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_OTHER };
+enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_PROCESS, OB_OTHER };
 #define MAX_OBJECTS 512
 #define MAX_HANDLES 1024
 #define HANDLE_BASE 0x100u
@@ -413,6 +474,9 @@ static object *ob_from_handle(uint32_t h)
     return slot < 0 ? NULL : &objs[handle_obj[slot] - 1];
 }
 
+static int process_of_handle(uint32_t h);   // defined with NtQueryInformationProcess: a process object or this process
+static void process_terminate(int pi, uint32_t status);   // threads section: every thread of the process dies
+
 static void ob_seed(void)
 {
     // What exists before smss runs. smss creates \Windows, \RPC Control, \Sessions and the rest itself.
@@ -425,18 +489,22 @@ static void ob_seed(void)
     objs[ob_add(OB_EVENT, "\\Device\\VolumesSafeForWriteAccess", NULL)].signaled = 1;
 }
 
-// Read the ObjectName of an OBJECT_ATTRIBUTES (ARM32: Length, RootDirectory, ObjectName *, Attributes, ...) as ASCII.
-static void ustr_read(uint32_t us, char *out, size_t n)
+// Read a UNICODE_STRING at `us` in `mem` as ASCII (the firmware's paths and command lines are ASCII).
+static void ustr_read_mem(uint8_t *mem, uint32_t us, char *out, size_t n)
 {
     out[0] = 0;
     if (!us || !in_guest(us, 8)) return;
     {
-        uint32_t len = K.cpu.mem[us] | K.cpu.mem[us + 1] << 8, buf = rd32(us + 4), j = 0;
+        uint32_t len = mem[us] | mem[us + 1] << 8, buf = in_guest(us + 4, 4) ? (uint32_t)(mem[us + 4] | mem[us + 5] << 8 | mem[us + 6] << 16 | (uint32_t)mem[us + 7] << 24) : 0;
+        uint32_t j = 0;
 
-        for (; j * 2 + 1 < len && j + 1 < n && in_guest(buf + j * 2, 2); j++) out[j] = (char)K.cpu.mem[buf + j * 2];
+        for (; j * 2 + 1 < len && j + 1 < n && in_guest(buf + j * 2, 2); j++) out[j] = (char)mem[buf + j * 2];
         out[j] = 0;
     }
 }
+
+// Read the ObjectName of an OBJECT_ATTRIBUTES (ARM32: Length, RootDirectory, ObjectName *, Attributes, ...) as ASCII.
+static void ustr_read(uint32_t us, char *out, size_t n) { ustr_read_mem(K.cpu.mem, us, out, n); }
 
 static void oa_name(uint32_t oa, char *out, size_t n) { ustr_read(in_guest(oa, 12) ? rd32(oa + 8) : 0, out, n); }
 
@@ -549,6 +617,43 @@ static uint32_t sys_create_symbolic_link_object(kernel *k)
 
 static uint32_t sys_create_object(kernel *k) { (void)k; return ob_create(2, OB_OTHER, "NtCreate*"); }
 static uint32_t sys_alpc_create_port(kernel *k) { (void)k; return ob_create(1, OB_PORT, "NtAlpcCreatePort"); }
+
+// NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length,
+// receive attrs, timeout): messages are accepted and dropped. Nothing is delivered back yet, so a caller
+// that blocks for a reply will need a real port queue.
+static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
+{
+    uint32_t port = arg(0), buflen = arg(5);
+    object *o = ob_from_handle(port);
+
+    (void)k;
+    if (!o || o->type != OB_PORT) return STATUS_INVALID_HANDLE;
+    if (buflen && in_guest(buflen, 4)) wr32(buflen, 0);
+    return STATUS_SUCCESS;
+}
+
+// NtAlpcConnectPort(handle *, UNICODE_STRING *name, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, flags,
+// server sid, PORT_MESSAGE *connection message, ULONG *buffer length, out attrs, in attrs, timeout *).
+// Minimal: a client port handle to an existing server port, and success at once. The server is not woken
+// with the connection message yet (smss will need that for the real handshake).
+static uint32_t sys_alpc_connect_port(kernel *k)
+{
+    uint32_t ph = arg(0), name = arg(1), msg = arg(6), buflen = arg(7), st;
+    char path[192];
+    int server, o;
+
+    (void)k;
+    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
+    ustr_read(name, path, sizeof path);
+    server = ob_find(path);
+    fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
+    if (server < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (objs[server].type != OB_PORT) return 0xC0000024u;                 // STATUS_OBJECT_TYPE_MISMATCH
+    if ((o = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+    if ((st = put_handle(ph, o))) return st;
+    if (msg && in_guest(msg, 4) && buflen && in_guest(buflen, 4)) wr32(buflen, rd16(msg + 2)); // PORT_MESSAGE.TotalLength
+    return STATUS_SUCCESS;
+}
 
 // NtSetEvent / NtResetEvent / NtClearEvent (handle, previous state *)
 static uint32_t event_state(unsigned set)
@@ -1284,15 +1389,17 @@ static uint32_t sys_read_file(kernel *k)
 // A section is anonymous memory or a data view of a file. Mapping one allocates guest memory and copies the contents in,
 // so two views of the same section do not alias. Image sections (SEC_IMAGE) are not mapped yet.
 
-static uint32_t guest_alloc(uint32_t size)
+static uint32_t proc_alloc(process *p, uint32_t size)
 {
-    uint32_t base = (K.heap_next + 0xffff) & ~0xffffu;
+    uint32_t base = (p->heap_next + 0xffff) & ~0xffffu;
 
     size = (size + 0xfff) & ~0xfffu;
     if (base + size > HEAP_END || base + size < base) return 0;
-    K.heap_next = base + size;
+    p->heap_next = base + size;
     return base;
 }
+
+static uint32_t guest_alloc(uint32_t size) { return proc_alloc(curp(), size); }
 
 // NtCreateSection(handle *, access, OBJECT_ATTRIBUTES *, maximum size *, protection, attributes, file handle)
 static uint32_t sys_create_section(kernel *k)
@@ -1331,6 +1438,7 @@ static const char *ob_type_name(int type)
     case OB_THREAD: return "Thread";
     case OB_IOPORT: return "IoCompletion";
     case OB_FACTORY: return "TpWorkerFactory";
+    case OB_PROCESS: return "Process";
     default: return "Object";
     }
 }
@@ -1507,6 +1615,250 @@ static uint32_t sys_query_system_information_ex(kernel *k)
     return STATUS_INVALID_INFO_CLASS;
 }
 
+// ---- processes ---------------------------------------------------------------------------------
+// NtCreateUserProcess gives a new process its own 2 GiB address space: ntdll.dll and the image are mapped
+// afresh (the same preferred bases, so ntdll's code addresses stay valid), the caller's process parameters
+// are rebuilt inside it, and the first thread starts in LdrInitializeThunk, suspended or ready.
+
+static int thread_create(int pi, uint32_t start, uint32_t param, uint32_t stack_size, int suspended, int fac);  // threads section
+static uint32_t thread_id_of(int i);      // threads section: the thread table is private there
+static int thread_object_of(int i);
+static void process_threads_forget(int pi);   // creation failed: release the threads pointed at that process
+
+// Copy one UNICODE_STRING of the caller's parameters to the child at `dst_us`, characters at *cursor.
+// Pointers are rebuilt, not rebased: the child gets its own copy of every string.
+static int copy_param_string(process *p, uint32_t src_us, uint32_t dst_us, uint32_t *cursor)
+{
+    uint32_t len, buf;
+
+    if (!in_guest(src_us, 8)) return -1;
+    len = rd16(src_us);
+    buf = rd32(src_us + 4);
+    if (len && !in_guest(buf, len)) return -1;
+    if (len + 2 > PARAMS + 0xf000 - *cursor) return -1;
+    if (len) memcpy(p->mem + *cursor, K.cpu.mem + buf, len);
+    mem_wr16(p->mem, *cursor + len, 0);
+    mem_wr16(p->mem, dst_us, (uint16_t)len);
+    mem_wr16(p->mem, dst_us + 2, (uint16_t)(len + 2));
+    mem_wr32(p->mem, dst_us + 4, *cursor);
+    *cursor += (len + 2 + 3) & ~3u;
+    return 0;
+}
+
+// Length in bytes of an environment block (sequence of NUL terminated UTF-16 strings, ended by an empty one).
+static uint32_t env_length(uint32_t env)
+{
+    for (uint32_t n = 0; n < 0x8000; n += 2) {
+        if (!in_guest(env + n, 4)) return 0;
+        if (!rd16(env + n) && !rd16(env + n + 2)) return n + 4;
+    }
+    return 0;
+}
+
+// Rebuild the caller's RTL_USER_PROCESS_PARAMETERS at the child's PARAMS address. Returns the block length,
+// 0 when the source is not a plausible normalized block. Only the fields ntdll reads are copied.
+static uint32_t copy_process_parameters(process *p, uint32_t src)
+{
+    static const uint16_t fields[] = { 0x24, 0x30, 0x38, 0x40, 0x70, 0x78, 0x80, 0x88 }; // UNICODE_STRINGs
+    uint32_t cursor = PARAMS + 0x1000, flags, env, env_len;
+
+    if (!in_guest(src, 0x90)) return 0;
+    flags = rd32(src + 8);
+    if (flags & 1) {                                       // normalized: the pointers are absolute, as we need
+        uint8_t hdr[0x90];
+
+        memcpy(hdr, K.cpu.mem + src, sizeof hdr);
+        memset(p->mem + PARAMS, 0, 0x1000);
+        memcpy(p->mem + PARAMS, hdr, sizeof hdr);
+        for (size_t i = 0; i < sizeof fields / sizeof *fields; i++)
+            if (copy_param_string(p, src + fields[i], PARAMS + fields[i], &cursor) != 0) return 0;
+        env = rd32(src + 0x48);
+        env_len = env ? env_length(env) : 0;
+        if (env_len && env_len <= PARAMS + 0xf000 - cursor) {
+            memcpy(p->mem + cursor, K.cpu.mem + env, env_len);
+            mem_wr32(p->mem, PARAMS + 0x48, cursor);
+            cursor += (env_len + 3) & ~3u;
+        } else {
+            mem_wr32(p->mem, PARAMS + 0x48, 0);
+        }
+        mem_wr32(p->mem, PARAMS + 0x08, flags | 1);
+        mem_wr32(p->mem, PARAMS + 0x00, cursor - PARAMS);   // MaximumLength
+        mem_wr32(p->mem, PARAMS + 0x04, cursor - PARAMS);   // Length
+        return cursor - PARAMS;
+    }
+    return 0;
+}
+
+// Map a PE file into a process, at its preferred base, and record it as a module for import resolution.
+static uint32_t map_image_into(process *p, const char *host, const char *name)
+{
+    struct pe_info info;
+    size_t len;
+    uint8_t *file = slurp(host, &len);
+    module *m;
+    int rc;
+
+    if (!file) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (pe_probe(file, len, &info) != PE_OK) { free(file); return 0xC000007Bu; } // STATUS_INVALID_IMAGE_FORMAT
+    if (!in_guest(info.image_base, info.size_of_image)) { free(file); return 0xC0000017u; }
+    for (int i = 0; i < p->nmods; i++) {
+        const module *o = &p->mods[i];
+
+        if (info.image_base < o->base + o->size && o->base < info.image_base + info.size_of_image) {
+            free(file);
+            return 0xC0000018u;                            // STATUS_CONFLICTING_ADDRESSES
+        }
+    }
+    m = &p->mods[p->nmods];
+    snprintf(m->name, sizeof m->name, "%s", name);
+    m->base = info.image_base;
+    m->size = info.size_of_image;
+    m->entry = info.entry_rva ? m->base + info.entry_rva : 0;
+    p->nmods++;
+    rc = pe_map(file, len, p->mem + m->base, m->size, m->base, resolve_import, p);
+    free(file);
+    return rc == PE_OK ? info.image_base : 0xC000007Bu;
+}
+
+// The image name from the attribute list (PS_ATTRIBUTE_IMAGE_NAME = 5): a UNICODE_STRING in principle,
+// raw UTF-16 text in this ntdll's list. Accept both; return 0 when there is none.
+static uint32_t attr_image_name(uint32_t al, char *out, size_t n)
+{
+    uint32_t total = al && in_guest(al, 4) ? rd32(al) : 0;
+
+    out[0] = 0;
+    for (uint32_t off = 4; off + 16 <= total && in_guest(al + off, 16); off += 16) {
+        uint32_t attr = rd32(al + off), val = rd32(al + off + 8);
+        uint32_t len, buf;
+
+        if ((attr & 0xffff) != 5 || !in_guest(val, 8)) continue;
+        len = rd16(val);
+        buf = rd32(val + 4);
+        if (len && len < 0x400 && in_guest(buf, len)) { ustr_read_mem(K.cpu.mem, val, out, n); return 1; }
+        {   // the value points straight at the characters: take them up to the NUL
+            uint32_t j = 0;
+
+            while (j + 1 < n && in_guest(val + 2 * j, 2) && K.cpu.mem[val + 2 * j]) { out[j] = (char)K.cpu.mem[val + 2 * j]; j++; }
+            out[j] = 0;
+            if (j) return 1;
+        }
+    }
+    return 0;
+}
+
+// NtCreateUserProcess(ProcessHandle *, ThreadHandle *, process access, thread access, process OA, thread OA,
+// process flags, thread flags, RTL_USER_PROCESS_PARAMETERS *, PS_CREATE_INFO *, PS_ATTRIBUTE_LIST *).
+static uint32_t sys_create_user_process(kernel *k)
+{
+    uint32_t ph = arg(0), th = arg(1), params = arg(8), ci = arg(9), al = arg(10);
+    char image[400], host[1024], attr_name[400];
+    int is_dir = 0, pi, ti = -1;
+    process *p;
+    uint32_t st = STATUS_SUCCESS, image_base, plen = 0;
+
+    (void)k;
+    if (!in_guest(ph, 4) || !in_guest(th, 4)) return STATUS_ACCESS_VIOLATION;
+    if (!in_guest(ci, 8) || rd32(ci) < 8) return 0xC000000Du;              // STATUS_INVALID_PARAMETER
+    if (rd32(ci + 4) != 0) return 0xC000000Du;                             // State must be PsCreateInitialState
+
+    image[0] = 0;
+    if (params && in_guest(params, 0x90)) ustr_read_mem(K.cpu.mem, params + 0x38, image, sizeof image);
+    if (!image[0] || hostfs_resolve(K.dir, image, host, sizeof host, &is_dir) != 0 || is_dir) {
+        if (!attr_image_name(al, attr_name, sizeof attr_name)) {
+            fprintf(stderr, "nt-boot: NtCreateUserProcess image \"%s\" not found\n", image);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        snprintf(image, sizeof image, "%s", attr_name);
+        if (hostfs_resolve(K.dir, image, host, sizeof host, &is_dir) != 0 || is_dir) {
+            fprintf(stderr, "nt-boot: NtCreateUserProcess image \"%s\" not found\n", image);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+    for (pi = 1; pi < nprocs; pi++) if (!procs[pi].mem) break;             // reuse a dead process slot
+    if (pi == nprocs) {
+        if (nprocs == MAX_PROC) return 0xC000009Au;                        // STATUS_INSUFFICIENT_RESOURCES
+        pi = nprocs++;
+    }
+    p = &procs[pi];
+    memset(p, 0, sizeof *p);
+    p->mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p->mem == MAP_FAILED) { p->mem = NULL; return 0xC0000017u; }
+    p->heap_next = HEAP_START;
+    p->pid = next_tid;
+    next_tid += 4;
+    p->obj = -1;
+
+    // ntdll first: the image's imports resolve against it, and the loader finds it listed already.
+    {
+        char ntpath[512];
+
+        snprintf(ntpath, sizeof ntpath, "%s/ntdll.dll", K.dir);
+        if ((st = map_image_into(p, ntpath, "ntdll.dll")) >= 0x80000000u) {
+            fprintf(stderr, "nt-boot: NtCreateUserProcess: cannot map ntdll in process %#x (%#x)\n", p->pid, st);
+            goto fail;
+        }
+    }
+    if ((st = map_image_into(p, host, strrchr(host, '/') ? strrchr(host, '/') + 1 : host)) >= 0x80000000u) {
+        fprintf(stderr, "nt-boot: NtCreateUserProcess: cannot map \"%s\" in process %#x (%#x)\n", host, p->pid, st);
+        goto fail;
+    }
+    image_base = procs[pi].mods[procs[pi].nmods - 1].base;
+
+    plen = params && in_guest(params, 0x90) ? copy_process_parameters(p, params) : 0;
+    if (!plen) {
+        fprintf(stderr, "nt-boot: NtCreateUserProcess: the process parameters at %#x cannot be copied\n", params);
+        st = 0xC000000Du;
+        goto fail;
+    }
+    build_kuser_mem(p->mem);
+    build_peb_mem(p->mem, image_base);
+    p->image_base = image_base;
+
+    // The first thread starts at the image entry, as the kernel's does, with PEB as its argument.
+    if ((ti = thread_create(pi, procs[pi].mods[procs[pi].nmods - 1].entry, PEB, 0, (arg(7) & 1) != 0, -1)) < 0) {
+        st = 0xC000009Au;
+        goto fail;
+    }
+    p->obj = ob_add(OB_PROCESS, "", NULL);
+    if (p->obj < 0) { st = 0xC000009Au; goto fail; }
+    objs[p->obj].aux = (uint32_t)pi;
+
+    if ((st = put_handle(ph, p->obj))) goto fail;
+    if ((st = put_handle(th, thread_object_of(ti)))) goto fail;
+
+    wr32(ci + 4, 6);                                        // PS_CREATE_STATE::PsCreateSuccess
+    wr32(ci + 8, rd32(ph));                                 // SuccessState.ProcessHandle
+    wr32(ci + 12, rd32(th));                                // SuccessState.ThreadHandle
+    wr32(ci + 16, PARAMS);                                  // SuccessState.UserProcessParametersNative
+    wr32(ci + 20, 0);                                       // SuccessState.UserProcessParametersWow64
+    wr32(ci + 24, plen);                                    // SuccessState.CurrentParameterSize
+
+    {   // outputs the caller asked for: the client id and the image information
+        uint32_t total = al && in_guest(al, 4) ? rd32(al) : 0;
+
+        for (uint32_t off = 4; off + 16 <= total && in_guest(al + off, 16); off += 16) {
+            uint32_t attr = rd32(al + off) & 0xffff, val = rd32(al + off + 8), ret = rd32(al + off + 12);
+
+            if (attr == 3 && in_guest(val, 8)) {
+                wr32(val, p->pid); wr32(val + 4, thread_id_of(ti));
+                if (ret && in_guest(ret, 4)) wr32(ret, 8);
+            } else if (attr == 6 && in_guest(val, 0x30)) {
+                memset(K.cpu.mem + val, 0, 0x30);
+                if (ret && in_guest(ret, 4)) wr32(ret, 0x30);
+            }
+        }
+    }
+    fprintf(stderr, "nt-boot: NtCreateUserProcess \"%s\" -> process %#x, thread %#x, image %#x%s\n", image, p->pid, thread_id_of(ti),
+            image_base, (arg(7) & 1) ? " (suspended)" : "");
+    return STATUS_SUCCESS;
+
+fail:
+    process_threads_forget(pi);
+    if (p->mem) munmap(p->mem, GUEST_SIZE);
+    p->mem = NULL;
+    return st;
+}
+
 static uint32_t sys_status_object_name_not_found(kernel *k) { (void)k; return STATUS_OBJECT_NAME_NOT_FOUND; }
 static uint32_t sys_status_not_supported(kernel *k) { (void)k; return 0xC00000BBu; }
 static uint32_t sys_status_not_found(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
@@ -1515,15 +1867,15 @@ static uint32_t sys_status_access_denied(kernel *k) { (void)k; return 0xC0000022
 
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
 
+// NtTerminateProcess(handle, status): 0 / -1 / a process handle; the calling process ends when its threads do.
 static uint32_t sys_terminate_process(kernel *k)
 {
-    uint32_t h = arg(0);
+    int pi = process_of_handle(arg(0));
 
-    if (h != 0 && h != 0xffffffffu) return STATUS_INVALID_HANDLE;
-    k->full_status = arg(1);
-    k->status = (int)(arg(1) & 0xff);
-    k->exited = 1;
-    return STATUS_SUCCESS;
+    (void)k;
+    if (pi < 0) return STATUS_INVALID_HANDLE;
+    process_terminate(pi, arg(1));
+    return pi == curproc ? SVC_BLOCKED : STATUS_SUCCESS;
 }
 
 // NtContinue(CONTEXT *, test_alert): restore r0-r12, sp, lr, pc and the flags from an ARM CONTEXT.
@@ -1545,14 +1897,16 @@ static uint32_t sys_continue(kernel *k)
 static uint32_t sys_allocate_virtual_memory(kernel *k)
 {
     uint32_t pbase = arg(1), psize = arg(3), base, size;
+    process *p = curp();
 
+    (void)k;
     if (!in_guest(pbase, 4) || !in_guest(psize, 4)) return STATUS_ACCESS_VIOLATION;
     base = rd32(pbase);
     size = (rd32(psize) + 0xfff) & ~0xfffu;
     if (!base) {
-        base = (k->heap_next + 0xffff) & ~0xffffu;
+        base = (p->heap_next + 0xffff) & ~0xffffu;
         if (base + size > HEAP_END || base + size < base) return 0xC0000017u; // STATUS_NO_MEMORY
-        k->heap_next = base + size;
+        p->heap_next = base + size;
     } else if (!in_guest(base, size)) {
         return 0xC00000F2u; // STATUS_INVALID_PARAMETER_4 range
     }
@@ -1568,15 +1922,34 @@ static uint32_t sys_protect_virtual_memory(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// Resolve a process handle to a process index (0, -1 and the current process mean this process).
+static int process_of_handle(uint32_t h)
+{
+    object *o;
+
+    if (h == 0 || h == 0xffffffffu) return curproc;
+    o = ob_from_handle(h);
+    return o && o->type == OB_PROCESS ? (int)o->aux : -1;
+}
+
 static uint32_t sys_query_information_process(kernel *k)
 {
     uint32_t cls = arg(1), buf = arg(2), len = arg(3), ret = arg(4);
+    int pi;
 
     (void)k;
+    if ((pi = process_of_handle(arg(0))) < 0) return STATUS_INVALID_HANDLE;
     if (cls == 0) { // ProcessBasicInformation
         if (len < 24 || !in_guest(buf, 24)) return 0xC0000004u; // STATUS_INFO_LENGTH_MISMATCH
-        wr32(buf + 0, 0); wr32(buf + 4, PEB); wr32(buf + 8, 1); wr32(buf + 12, 8); wr32(buf + 16, 0x100); wr32(buf + 20, 4);
+        wr32(buf + 0, procs[pi].exited ? procs[pi].exit_status : 0x103); wr32(buf + 4, PEB); wr32(buf + 8, 1); wr32(buf + 12, 8);
+        wr32(buf + 16, procs[pi].pid); wr32(buf + 20, 4);
         if (ret) wr32(ret, 24);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 0x18) { // ProcessSessionInformation: the session id (everything here is session 0)
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, 0);
+        if (ret) wr32(ret, 4);
         return STATUS_SUCCESS;
     }
     if (cls == 26 || cls == 34 || cls == 36) { // Wow64Information, ExecuteFlags, Cookie: one 32-bit value
@@ -1635,6 +2008,10 @@ static uint32_t sys_query_system_information(kernel *k)
             wr16(buf + 2, 0x0f);         // level
         }
         break;
+    case 9: // SystemFlagsInformation: no global debug flags
+        need = 4;
+        if (len >= need && in_guest(buf, need)) wr32(buf, 0);
+        break;
     case 0x37: // SystemNumaProcessorMap: highest node 0, one node owning processor 0
         need = 264;
         if (len >= need && in_guest(buf, need)) {
@@ -1664,12 +2041,10 @@ static uint32_t sys_query_system_information(kernel *k)
 static uint32_t sys_query_virtual_memory(kernel *k)
 {
     uint32_t addr = arg(1), cls = arg(2), buf = arg(3), len = arg(4), ret = arg(5);
-    const module *m = NULL;
+    const module *m = module_of(addr);
 
     (void)k;
     if (!in_guest(addr, 1)) return 0xC000000Du; // STATUS_INVALID_PARAMETER
-    for (int i = 0; i < K.nmods; i++)
-        if (addr >= K.mods[i].base && addr < K.mods[i].base + K.mods[i].size) m = &K.mods[i];
     for (int i = 0; i < nviews; i++)
         if (addr >= views[i].base && addr < views[i].base + views[i].size) m = &views[i];
     if (cls == 6) { // MemoryImageInformation: ImageBase, SizeOfImage, ImageFlags
@@ -1729,10 +2104,6 @@ static uint32_t sys_hard_error(kernel *k)
 // saved r0. There is no preemption: a thread that spins on a flag another thread must set never gives way.
 // Time is virtual when every thread sleeps: the clock jumps to the first deadline instead of waiting.
 
-#define SVC_BLOCKED 0xfffffffdu     // result marker: the calling thread blocked, its r0 is written by whoever wakes it
-#define STATUS_ALERTED 0x101u
-#define STATUS_TIMEOUT 0x102u
-#define MAX_THREADS 64
 #define MAX_WAIT 16
 #define MAX_FACTORIES 16
 #define MAX_WORKERS 8
@@ -1742,6 +2113,7 @@ enum { WK_NONE, WK_ALERT, WK_OBJECTS, WK_PORT, WK_FACTORY, WK_SLEEP };
 
 typedef struct {
     int state, wait;            // TS_*, WK_*
+    int proc;                   // index in procs[]
     uint32_t tid, teb;
     thumb_cpu cpu;              // registers while the thread is not running
     int alerted;                // NtAlertThreadByThreadId arrived before the wait
@@ -1754,13 +2126,12 @@ typedef struct {
     uint32_t exit_status;
 } thread;
 
-typedef struct { int obj, port; uint32_t start, param, max; unsigned credits; } factory;   // credits: releases no worker has taken yet
+typedef struct { int obj, port, proc; uint32_t start, param, max; unsigned credits; } factory;   // credits: releases no worker has taken yet
 
 static thread thr[MAX_THREADS];
 static factory facs[MAX_FACTORIES];
 static int nfacs, cur;
 static uint64_t skew_ns;
-static uint32_t next_tid = 0x108;
 
 static uint64_t now_ns(void)
 {
@@ -1807,6 +2178,14 @@ static int live_threads(void)
     return n;
 }
 
+static int proc_threads(int pi)
+{
+    int n = 0;
+
+    for (int i = 0; i < MAX_THREADS; i++) n += thr[i].proc == pi && thr[i].state != TS_FREE && thr[i].state != TS_DEAD;
+    return n;
+}
+
 static void wake(int i, uint32_t status)
 {
     thr[i].state = TS_READY;
@@ -1818,6 +2197,7 @@ static void wake(int i, uint32_t status)
 static void threads_init(void)
 {
     thr[0].state = TS_RUNNING;
+    thr[0].proc = 0;
     thr[0].tid = 0x104;
     thr[0].teb = TEB;
     thr[0].deadline = NT_FOREVER;
@@ -1830,13 +2210,13 @@ static void threads_init(void)
 
 static int obj_waitable(const object *o)
 {
-    return o->type == OB_EVENT || o->type == OB_THREAD || o->type == OB_MUTANT || o->type == OB_SEMAPHORE;
+    return o->type == OB_EVENT || o->type == OB_THREAD || o->type == OB_MUTANT || o->type == OB_SEMAPHORE || o->type == OB_PROCESS;
 }
 
 static int obj_ready(const object *o, int t)
 {
     switch (o->type) {
-    case OB_EVENT: case OB_THREAD: return o->signaled;
+    case OB_EVENT: case OB_THREAD: case OB_PROCESS: return o->signaled;
     case OB_MUTANT: return o->aux == 0 || o->aux == (uint32_t)t + 1;   // aux: owner thread + 1
     case OB_SEMAPHORE: return o->aux > 0;                               // aux: count, size: maximum
     default: return 0;
@@ -1917,6 +2297,7 @@ static uint32_t sys_wait_for_multiple_objects(kernel *k)
         object *o = ob_from_handle(rd32(hp + 4 * i));
 
         if (!o) return STATUS_INVALID_HANDLE;
+        if (K.trace) fprintf(stderr, "  wait[%u] handle %#x type %s\n", i, rd32(hp + 4 * i), ob_type_name(o->type));
         ix[i] = (int)(o - objs);
     }
     return do_wait(ix, (int)n, arg(2) == 0, arg(4));
@@ -2034,8 +2415,10 @@ static uint32_t sys_open_semaphore(kernel *k) { (void)k; return ob_open(2, OB_SE
 
 // A new thread starts the way the kernel starts one: in LdrInitializeThunk with a CONTEXT whose pc is
 // RtlUserThreadStart(start, param); the loader does its per-thread work and then NtContinues into it.
-static int thread_create(uint32_t start, uint32_t param, uint32_t stack_size, int suspended, int fac)
+// `pi` is the process the thread belongs to; all of its memory comes from that address space.
+static int thread_create(int pi, uint32_t start, uint32_t param, uint32_t stack_size, int suspended, int fac)
 {
+    process *p = &procs[pi];
     uint32_t stack, teb, ctx;
     thread *t;
     int i, obj;
@@ -2043,13 +2426,14 @@ static int thread_create(uint32_t start, uint32_t param, uint32_t stack_size, in
     for (i = 0; i < MAX_THREADS && thr[i].state != TS_FREE; i++) ;
     if (i == MAX_THREADS) return -1;
     if (stack_size < 0x10000 || stack_size > 0x400000) stack_size = 0x100000;
-    stack = guest_alloc(stack_size);
-    teb = guest_alloc(0x1000);
-    ctx = guest_alloc(0x1000);
+    stack = proc_alloc(p, stack_size);
+    teb = proc_alloc(p, 0x1000);
+    ctx = proc_alloc(p, 0x1000);
     if (!stack || !teb || !ctx) return -1;
     if ((obj = ob_add(OB_THREAD, "", NULL)) < 0) return -1;
     t = &thr[i];
     memset(t, 0, sizeof *t);
+    t->proc = pi;
     t->tid = next_tid;
     next_tid += 4;
     t->teb = teb;
@@ -2059,20 +2443,20 @@ static int thread_create(uint32_t start, uint32_t param, uint32_t stack_size, in
     t->deadline = NT_FOREVER;
     objs[obj].aux = (uint32_t)i;
 
-    wr32(teb + 0x04, stack + stack_size);                                // NtTib.StackBase
-    wr32(teb + 0x08, stack);                                             // NtTib.StackLimit
-    wr32(teb + 0x18, teb);                                               // NtTib.Self
-    wr32(teb + 0x20, 0x100);                                             // ClientId.UniqueProcess
-    wr32(teb + 0x24, t->tid);                                            // ClientId.UniqueThread
-    wr32(teb + 0x30, PEB);                                               // ProcessEnvironmentBlock
-    wr32(ctx + 0x04, start);                                             // r0
-    wr32(ctx + 0x08, param);                                             // r1
-    wr32(ctx + 0x38, stack + stack_size - 0x20);                         // sp
-    wr32(ctx + 0x40, K.rtl_start);                                       // pc
-    wr32(ctx + 0x44, 0x01000000);                                        // cpsr: Thumb
+    mem_wr32(p->mem, teb + 0x04, stack + stack_size);                    // NtTib.StackBase
+    mem_wr32(p->mem, teb + 0x08, stack);                                 // NtTib.StackLimit
+    mem_wr32(p->mem, teb + 0x18, teb);                                   // NtTib.Self
+    mem_wr32(p->mem, teb + 0x20, p->pid);                                // ClientId.UniqueProcess
+    mem_wr32(p->mem, teb + 0x24, t->tid);                                // ClientId.UniqueThread
+    mem_wr32(p->mem, teb + 0x30, PEB);                                   // ProcessEnvironmentBlock
+    mem_wr32(p->mem, ctx + 0x04, start);                                 // r0
+    mem_wr32(p->mem, ctx + 0x08, param);                                 // r1
+    mem_wr32(p->mem, ctx + 0x38, stack + stack_size - 0x20);             // sp
+    mem_wr32(p->mem, ctx + 0x40, K.rtl_start);                           // pc
+    mem_wr32(p->mem, ctx + 0x44, 0x01000000);                            // cpsr: Thumb
 
-    t->cpu.mem = K.cpu.mem;
-    t->cpu.mem_size = K.cpu.mem_size;
+    t->cpu.mem = p->mem;
+    t->cpu.mem_size = GUEST_SIZE;
     t->cpu.r[0] = ctx;
     t->cpu.r[1] = K.ntdll_base;
     t->cpu.r[13] = stack + stack_size - 0x40;
@@ -2084,16 +2468,30 @@ static int thread_create(uint32_t start, uint32_t param, uint32_t stack_size, in
     return i;
 }
 
+static uint32_t thread_id_of(int i) { return thr[i].tid; }
+static int thread_object_of(int i) { return thr[i].obj; }
+
+// Creation failed after the thread was built: drop every thread that points at that process.
+static void process_threads_forget(int pi)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].proc == pi && thr[i].state != TS_FREE && thr[i].state != TS_DEAD) {
+            thr[i].state = TS_FREE;
+            thr[i].wait = WK_NONE;
+        }
+}
+
 // NtCreateThreadEx(handle *, access, OBJECT_ATTRIBUTES *, process, start, argument, flags, zero bits, stack size,
 // maximum stack size, PS_ATTRIBUTE_LIST *). The attribute list may ask for the ClientId (3) and the TEB address (1).
 static uint32_t sys_create_thread_ex(kernel *k)
 {
     uint32_t st, alist = arg(10), stack = arg(9) ? arg(9) : arg(8);
-    int i;
+    int i, pi = process_of_handle(arg(3));
 
     (void)k;
     if (!in_guest(arg(0), 4)) return STATUS_ACCESS_VIOLATION;
-    if ((i = thread_create(arg(4), arg(5), stack, (arg(6) & 1) != 0, -1)) < 0) return 0xC000009Au;
+    if (pi < 0) return STATUS_INVALID_HANDLE;
+    if ((i = thread_create(pi, arg(4), arg(5), stack, (arg(6) & 1) != 0, -1)) < 0) return 0xC000009Au;
     if ((st = put_handle(arg(0), thr[i].obj))) return st;
     if (alist && in_guest(alist, 4)) {
         uint32_t total = rd32(alist);
@@ -2101,11 +2499,12 @@ static uint32_t sys_create_thread_ex(kernel *k)
         for (uint32_t off = 4; off + 16 <= total && in_guest(alist + off, 16); off += 16) {
             uint32_t attr = rd32(alist + off) & 0xffff, value = rd32(alist + off + 8), retlen = rd32(alist + off + 12);
 
-            if (attr == 3 && in_guest(value, 8)) { wr32(value, 0x100); wr32(value + 4, thr[i].tid); if (retlen && in_guest(retlen, 4)) wr32(retlen, 8); }
+            if (attr == 3 && in_guest(value, 8)) { wr32(value, procs[pi].pid); wr32(value + 4, thr[i].tid); if (retlen && in_guest(retlen, 4)) wr32(retlen, 8); }
             else if (attr == 1 && in_guest(value, 4)) { wr32(value, thr[i].teb); if (retlen && in_guest(retlen, 4)) wr32(retlen, 4); }
         }
     }
-    fprintf(stderr, "nt-boot: thread %#x created, start %#x(%#x)%s\n", thr[i].tid, arg(4), arg(5), (arg(6) & 1) ? " suspended" : "");
+    fprintf(stderr, "nt-boot: thread %#x created in process %#x, start %#x(%#x)%s\n", thr[i].tid, procs[pi].pid, arg(4), arg(5),
+            (arg(6) & 1) ? " suspended" : "");
     return STATUS_SUCCESS;
 }
 
@@ -2121,19 +2520,43 @@ static uint32_t sys_resume_thread(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// The last thread of a process is gone: signal its process object and wake whoever waits on it.
+static void process_mark_exited(int pi, uint32_t status)
+{
+    if (procs[pi].exited) return;
+    procs[pi].exited = 1;
+    procs[pi].exit_status = status;
+    if (procs[pi].obj >= 0) objs[procs[pi].obj].signaled = 1;
+    wake_check();
+    if (!live_threads()) {                // every process is gone: the run is over
+        K.full_status = status;
+        K.status = (int)(status & 0xff);
+        K.exited = 1;
+    }
+}
+
 static void thread_die(int i, uint32_t status)
 {
+    if (thr[i].state == TS_DEAD) return;
     thr[i].state = TS_DEAD;
     thr[i].wait = WK_NONE;
     thr[i].exit_status = status;
     objs[thr[i].obj].signaled = 1;
-    if (!live_threads()) {                // the last thread ends the process
-        K.full_status = status;
-        K.status = (int)(status & 0xff);
-        K.exited = 1;
-        return;
-    }
-    wake_check();
+    if (!proc_threads(thr[i].proc)) process_mark_exited(thr[i].proc, status);
+    else wake_check();
+}
+
+// NtTerminateProcess(handle, status): the process object's threads all die.
+static void process_terminate(int pi, uint32_t status)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].proc == pi && thr[i].state != TS_FREE && thr[i].state != TS_DEAD) {
+            thr[i].state = TS_DEAD;
+            thr[i].wait = WK_NONE;
+            thr[i].exit_status = status;
+            objs[thr[i].obj].signaled = 1;
+        }
+    process_mark_exited(pi, status);
 }
 
 // NtTerminateThread(handle, status)
@@ -2160,7 +2583,7 @@ static uint32_t sys_query_information_thread(kernel *k)
     if (!in_guest(buf, 0x1c)) return STATUS_ACCESS_VIOLATION;
     wr32(buf + 0x00, thr[i].state == TS_DEAD ? thr[i].exit_status : 0x103);   // ExitStatus, STILL_ACTIVE
     wr32(buf + 0x04, thr[i].teb);                                        // TebBaseAddress
-    wr32(buf + 0x08, 0x100);                                             // ClientId.UniqueProcess
+    wr32(buf + 0x08, procs[thr[i].proc].pid);                            // ClientId.UniqueProcess
     wr32(buf + 0x0c, thr[i].tid);                                        // ClientId.UniqueThread
     wr32(buf + 0x10, 1);                                                 // AffinityMask
     wr32(buf + 0x14, 8);                                                 // Priority
@@ -2190,7 +2613,7 @@ static void factory_spawn(int fi)
 
     if ((unsigned)fac_count(fi, -1, 0) >= cap) return;
     if (fac_count(fi, TS_BLOCKED, 0) || fac_count(fi, -1, 1)) return;   // an idle or not yet started worker will take it
-    if (thread_create(f->start, f->param, 0, 0, fi) >= 0)
+    if (thread_create(f->proc, f->start, f->param, 0, 0, fi) >= 0)
         fprintf(stderr, "nt-boot: worker factory %d starts worker thread %#x at %#x(%#x)\n", fi, next_tid - 4, f->start, f->param);
 }
 
@@ -2299,12 +2722,14 @@ static uint32_t sys_create_worker_factory(kernel *k)
 {
     object *port = port_from_handle(arg(3)), *o;
     uint32_t st;
+    int pi = process_of_handle(arg(4));
 
     (void)k;
     if (!port) return STATUS_INVALID_HANDLE;
+    if (pi < 0) return STATUS_INVALID_HANDLE;
     if (nfacs == MAX_FACTORIES) return 0xC000009Au;
     if ((st = ob_create(2, OB_FACTORY, "NtCreateWorkerFactory")) || !(o = created_object(st))) return st;
-    facs[nfacs] = (factory){ .obj = (int)(o - objs), .port = (int)(port - objs), .start = arg(5), .param = arg(6), .max = arg(7) };
+    facs[nfacs] = (factory){ .obj = (int)(o - objs), .port = (int)(port - objs), .proc = pi, .start = arg(5), .param = arg(6), .max = arg(7) };
     o->fac = nfacs++;
     return STATUS_SUCCESS;
 }
@@ -2404,6 +2829,7 @@ static int schedule(void)
             cur = next;
             K.cpu = thr[cur].cpu;
             K.cpu.icount = icount;
+            curproc = thr[cur].proc;       // address space, heap cursor and derived pointers follow the thread
             thr[cur].state = TS_RUNNING;
             return 0;
         }
@@ -2421,6 +2847,7 @@ static const svc_impl impls[] = {
     { "NtQuerySystemInformation", sys_query_system_information },
     { "NtClose", sys_close },
     { "NtTerminateProcess", sys_terminate_process },
+    { "NtCreateUserProcess", sys_create_user_process },
     { "NtContinue", sys_continue },
     { "NtAllocateVirtualMemory", sys_allocate_virtual_memory },
     { "NtFreeVirtualMemory", sys_ok },
@@ -2447,6 +2874,8 @@ static const svc_impl impls[] = {
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
+    { "NtAlpcConnectPort", sys_alpc_connect_port },
+    { "NtAlpcSendWaitReceivePort", sys_alpc_send_wait_receive_port },
     { "NtCreateWaitCompletionPacket", sys_create_object },
     { "NtCreateIoCompletion", sys_create_io_completion },
     { "NtSetIoCompletion", sys_set_io_completion },
@@ -2594,11 +3023,18 @@ int main(int argc, char **argv)
     if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-w addr] [-n max_insns] dir program.exe", NULL);
     K.dir = argv[ai];
 
+    procs[0].mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (procs[0].mem == MAP_FAILED) return die("cannot map guest memory", strerror(errno));
+    procs[0].heap_next = HEAP_START;
+    procs[0].pid = 0x100;
+    procs[0].obj = -1;
+    nprocs = 1;
+    curproc = 0;
+    K.cpu.mem = procs[0].mem;
     K.cpu.mem_size = GUEST_SIZE;
-    K.cpu.mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (K.cpu.mem == MAP_FAILED) return die("cannot map guest memory", strerror(errno));
-    K.heap_next = HEAP_START;
     ob_seed();
+    procs[0].obj = ob_add(OB_PROCESS, "", NULL);
+    objs[procs[0].obj].aux = 0;
     reg_seed();
     threads_init();
 
@@ -2606,8 +3042,8 @@ int main(int argc, char **argv)
     if ((rc = load_image("ntdll.dll", path))) return rc;
     snprintf(path, sizeof path, "%s/%s", K.dir, argv[ai + 1]);
     if ((rc = load_image(argv[ai + 1], path))) return rc;
-    ntdll = find_module("ntdll.dll");
-    prog = find_module(argv[ai + 1]);
+    ntdll = find_module_in(&procs[0], "ntdll.dll");
+    prog = find_module_in(&procs[0], argv[ai + 1]);
     fprintf(stderr, "nt-boot: %s at 0x%08x, ntdll.dll at 0x%08x; learned %d system call names\n", prog->name, prog->base,
             ntdll->base, learn_services(ntdll));
 
