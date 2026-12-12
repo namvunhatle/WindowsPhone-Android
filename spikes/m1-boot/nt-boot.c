@@ -1608,13 +1608,26 @@ static uint32_t sys_open_section(kernel *k) { (void)k; return ob_open(2, OB_SECT
 // read, for example to verify a checksum, not run); the view is remembered so NtQueryVirtualMemory can describe it.
 static int resolve_unbound(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr)
 {
-    (void)ctx; (void)dll; (void)name; (void)ordinal;
-    *addr = 0;
-    return 0;
+    (void)ctx; (void)dll; (void)name; (void)ordinal; (void)addr;
+    return PE_RESOLVE_KEEP;                                // the loader in the guest snaps the imports
 }
 
 static module views[16];
 static int nviews;
+static void fill_image_information(uint32_t at, const char *host);
+
+// Is [base, base+size) free in the running process: inside guest memory and clear of its loaded modules and views?
+static int range_free(uint32_t base, uint32_t size)
+{
+    const process *p = curp();
+
+    if (!base || !in_guest(base, size)) return 0;
+    for (int i = 0; i < p->nmods; i++)
+        if (base < p->mods[i].base + p->mods[i].size && p->mods[i].base < base + size) return 0;
+    for (int i = 0; i < nviews; i++)
+        if (base < views[i].base + views[i].size && views[i].base < base + size) return 0;
+    return 1;
+}
 
 static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
 {
@@ -1626,7 +1639,11 @@ static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
 
     if (!file) return 0xC0000128u;                          // STATUS_FILE_INVALID
     if (pe_probe(file, len, &info) != PE_OK) { free(file); return 0xC000007Bu; } // STATUS_INVALID_IMAGE_FORMAT
-    if (!(base = guest_alloc(info.size_of_image))) { free(file); return 0xC0000017u; }
+    // At the caller's base when it names one, else at the image's own base when that is free (the guest loader then
+    // needs no relocation), else anywhere (pe_map relocates).
+    base = rd32(pbase);
+    if (!range_free(base, info.size_of_image)) base = range_free(info.image_base, info.size_of_image) ? info.image_base : 0;
+    if (!base && !(base = guest_alloc(info.size_of_image))) { free(file); return 0xC0000017u; }
     rc = pe_map(file, len, K.cpu.mem + base, info.size_of_image, base, resolve_unbound, NULL);
     free(file);
     if (rc != PE_OK) { fprintf(stderr, "nt-boot: image view of \"%s\": pe_map status %d\n", o->host, rc); return 0xC000007Bu; }
@@ -1637,6 +1654,29 @@ static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
     }
     wr32(pbase, base);
     wr32(pview, (info.size_of_image + 0xfff) & ~0xfffu);
+    return STATUS_SUCCESS;
+}
+
+// NtQuerySection(section, class, buffer, length, return length *): class 0 SectionBasicInformation (BaseAddress,
+// AllocationAttributes, MaximumSize) and class 1 SectionImageInformation (what the loader reads for an image section).
+static uint32_t sys_query_section(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t cls = arg(1), buf = arg(2), len = arg(3), ret = arg(4), need = cls == 1 ? 0x30 : 0x10;
+
+    (void)k;
+    if (!o || o->type != OB_SECTION) return STATUS_INVALID_HANDLE;
+    if (cls != 0 && cls != 1) return STATUS_INVALID_INFO_CLASS;
+    if (ret && in_guest(ret, 4)) wr32(ret, need);
+    if (len < need || !in_guest(buf, need)) return 0xC0000004u;           // STATUS_INFO_LENGTH_MISMATCH
+    if (cls == 1) {
+        if (!o->image || !o->host[0]) return 0xC000007Bu;                // not an image section
+        fill_image_information(buf, o->host);
+        return STATUS_SUCCESS;
+    }
+    memset(K.cpu.mem + buf, 0, 0x10);
+    wr32(buf + 4, o->image ? 0x1000000u : 0x8000000u);                    // SEC_IMAGE or SEC_COMMIT
+    wr32(buf + 8, o->size);
     return STATUS_SUCCESS;
 }
 
@@ -1779,8 +1819,8 @@ static uint32_t copy_process_parameters(process *p, uint32_t src)
     return 0;
 }
 
-// Imports of an image mapped by NtCreateUserProcess: bind what is already loaded in the new process (ntdll.dll) and leave
-// the rest at 0 without failing. The kernel does not resolve imports either; ntdll's loader loads the other DLLs
+// Imports of an image mapped by NtCreateUserProcess: bind what is already loaded in the new process (ntdll.dll) and keep
+// the rest as the file has them (hint/name RVAs; writing 0 hid the descriptor from the loader). The kernel does not resolve imports either; ntdll's loader loads the other DLLs
 // (csrss.exe imports CSRSRV.dll, for one) through the file and section calls and snaps the import table itself.
 static int resolve_import_lenient(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr)
 {
@@ -1788,7 +1828,7 @@ static int resolve_import_lenient(void *ctx, const char *dll, const char *name, 
     module *m = find_module_in(p, dll);
 
     (void)ordinal;
-    *addr = m && name ? pe_export(p->mem + m->base, m->size, m->base, name) : 0;
+    if (!m || !name || !(*addr = pe_export(p->mem + m->base, m->size, m->base, name))) return PE_RESOLVE_KEEP;
     return 0;
 }
 
@@ -3523,6 +3563,7 @@ static const svc_impl impls[] = {
     { "NtQueryVolumeInformationFile", sys_query_volume_information_file },
     { "NtOpenSection", sys_open_section },
     { "NtCreateSection", sys_create_section },
+    { "NtQuerySection", sys_query_section },
     { "NtDuplicateObject", sys_duplicate_object },
     { "NtQueryDirectoryObject", sys_query_directory_object },
     { "NtAlpcSetInformation", sys_alpc_set_information },

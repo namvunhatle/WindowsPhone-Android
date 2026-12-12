@@ -18,6 +18,7 @@ static int resolve(void *ctx, const char *dll, const char *name, uint16_t ord, u
   if (strcasecmp(dll, "lib.dll") || !name) return 1;
   *a = pe_export(libimg, libn, libbase, name); return !*a;
 }
+static int keep(void *ctx, const char *dll, const char *name, uint16_t ord, uint32_t *a) { (void)ctx; (void)dll; (void)name; (void)ord; (void)a; return PE_RESOLVE_KEEP; }
 static void show(void *ctx, const char *n, uint32_t a) { (void)ctx; printf("  export %s @ 0x%08x\n", n, a); }
 
 int main(int argc, char **argv) {
@@ -50,6 +51,16 @@ int main(int argc, char **argv) {
     if (v >= 0x10000000 && v < 0x10000000 + n && !memcmp(img + (v - 0x10000000), "hello", 6)) want++;
   }
   CHECK(cnt == 2); CHECK(want == 1);
+  /* A resolver that keeps the slots leaves the file's hint/name RVAs in the IAT (a loader will snap them itself). */
+  memset(img, 0, n);
+  CHECK(pe_map(af, an, img, n, 0x10000000, keep, NULL) == PE_OK);
+  uint32_t kept = 0, bound = 0;
+  for (size_t i = 0; i + 4 <= n; i += 4) {
+    uint32_t v = img[i] | img[i+1] << 8 | img[i+2] << 16 | (uint32_t)img[i+3] << 24;
+    if (v == pe_export(libimg, libn, libbase, "lib_add") || v == pe_export(libimg, libn, libbase, "lib_value")) bound++;
+    if (v && v + 9 < n && !memcmp(img + v + 2, "lib_add", 8)) kept++;
+  }
+  CHECK(bound == 0); CHECK(kept >= 1);
   /* Wrong machine. */
   memcpy(bad, af, 64); uint32_t pe = af[0x3C]; uint8_t *c = malloc(an); memcpy(c, af, an); c[pe + 4] = 0x4c; c[pe + 5] = 1;
   CHECK(pe_probe(c, an, &ai) == PE_E_MACHINE);

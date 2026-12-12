@@ -136,7 +136,9 @@ int pe_map(const uint8_t *f, size_t len, uint8_t *img, size_t n, uint32_t base,
         const char *name = NULL; uint16_t ord = 0;
         if (v >> 31) ord = v & 0xFFFF;
         else { if (!(name = cstr(img, n, (v & 0x7FFFFFFF) + 2))) return PE_E_IMPORT; }
-        if (!resolve || resolve(ctx, dll, name, ord, &addr)) return PE_E_UNRESOLVED;
+        int rc = resolve ? resolve(ctx, dll, name, ord, &addr) : 1;
+        if (rc == PE_RESOLVE_KEEP) continue;
+        if (rc) return PE_E_UNRESOLVED;
         w32(ie, addr);
       }
     }

@@ -26,7 +26,9 @@ struct pe_info {
 /* Reads and validates headers only. */
 int pe_probe(const uint8_t *file, size_t len, struct pe_info *out);
 
-/* Resolves one import: `dll`/`name` (or `ordinal` when name is NULL). Return 0 and set *addr, or non-zero. */
+/* Resolves one import: `dll`/`name` (or `ordinal` when name is NULL). Return 0 and set *addr, or non-zero. Returning
+   PE_RESOLVE_KEEP leaves the IAT slot as the file has it (the hint/name RVA), for a loader that snaps the import itself. */
+#define PE_RESOLVE_KEEP 2
 typedef int (*pe_resolver)(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr);
 
 /* Maps `file` into `image` (size >= size_of_image, zeroed by the caller), as if loaded at `base`.
