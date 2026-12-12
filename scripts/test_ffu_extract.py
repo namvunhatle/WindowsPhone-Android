@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Builds a small synthetic FFU (same layout as the public format) and checks ffu_extract reads it back."""
+import contextlib
+import io
 import os
 import struct
 import sys
@@ -11,14 +13,83 @@ import ffu_extract as fx  # noqa: E402
 
 CHUNK, BS, SECTOR = 4096, 4096, 512
 
+# A minimal 7-Zip stand-in: it "lists" and "extracts" the files recorded in the synthetic partition, so
+# extract_dlls runs its real code path without the firmware or the real 7-Zip.
+FAKE_7Z = '''#!/usr/bin/env python3
+"""Minimal 7-Zip stand-in that reads the FAKE7Z file table in the synthetic image."""
+import os
+import sys
+
+MARK = b"FAKE7Z\\n"
+args = sys.argv[1:]
+
+
+def entries(path):
+    data = open(path, "rb").read()
+    at = data.find(MARK)
+    if at < 0:
+        return []
+    text = data[at + len(MARK):].split(b"\\0", 1)[0].decode()
+    out = []
+    for line in text.splitlines():
+        name, _, content = line.partition(" ")
+        out.append((name, bytes.fromhex(content)))
+    return out
+
+
+if args[0] == "l":
+    for name, _ in entries(args[-1]):
+        print("Path = " + name)
+elif args[0] == "e":
+    outdir = next(a[2:] for a in args if a.startswith("-o"))
+    for name, content in entries(args[-2]):
+        if name == args[-1]:
+            with open(os.path.join(outdir, os.path.basename(name)), "wb") as f:
+                f.write(content)
+'''
+
 
 def pad(b, a):
     return b + bytes(fx.align(len(b), a) - len(b))
 
 
+def fixture_table():
+    """The files the synthetic Windows/System32 holds, one line each: image path and hex content."""
+    lines = [b"FAKE7Z\n"]
+    for name in fx.DLLS:
+        win = "WINDOWS/SYSTEM32/" + name.upper()
+        lines.append(("%s %s\n" % (win, ("fake " + name).encode().hex())).encode())
+    return b"".join(lines)
+
+
+def extract_with_fake_7z(img, d):
+    bindir = os.path.join(d, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    sz = os.path.join(bindir, "7zz")
+    with open(sz, "w") as f:
+        f.write(FAKE_7Z)
+    os.chmod(sz, 0o755)
+    out = os.path.join(d, "dlls")
+    old = os.environ.get("PATH", "")
+    os.environ["PATH"] = bindir + os.pathsep + old
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            fx.extract_dlls(img, out)
+    finally:
+        os.environ["PATH"] = old
+    for name in fx.DLLS:
+        p = os.path.join(out, name)  # "config/SYSTEM" lands in the config/ subdirectory
+        assert os.path.isfile(p), "missing after extraction: " + name
+        assert open(p, "rb").read() == ("fake " + name).encode(), name
+    for name in ("basesrv.dll", "winsrv.dll", "conkbd.dll"):
+        assert name in printed.getvalue(), "not extracted: " + name
+    return out
+
+
 def build(hdr_len):
     # Disk: GPT at LBA1 with entries at LBA2, a "MainOS" partition at blocks 8..11, a hole at block 10.
     part = [bytes([0x40 + i]) * BS for i in range(4)]
+    part[0] = pad(fixture_table(), BS)  # block 8 of the disk; the fake 7-Zip finds it here
     gpt_hdr = bytearray(SECTOR)
     gpt_hdr[:8] = b"EFI PART"
     struct.pack_into("<QII", gpt_hdr, 72, 2, 128, 128)
@@ -62,6 +133,7 @@ def main():
             assert got[:2 * BS] == part[0] + part[1], "partition content"
             assert got[2 * BS:3 * BS] == bytes(BS), "hole must read as zero"
             assert got[3 * BS:] == part[3], "block 11"
+            extract_with_fake_7z(out, d)
             # Corrupt: wrong signature and truncation must be rejected.
             bad = bytearray(blob)
             bad[4] = ord("X")
