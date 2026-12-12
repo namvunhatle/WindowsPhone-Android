@@ -525,6 +525,19 @@ static thumb_step execute(ctx *x)
     case T_LDM: case T_STM: return exec_multiple(x);
     case T_CLREX: x->c->excl_valid = 0; return STEP_OK;
     case T_NOP: return STEP_OK;
+    case T_MRS: {
+        thumb_cpu *c = x->c;
+        c->r[d->rd] = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28) |
+                      ((uint32_t)c->q << 27) | ((uint32_t)(c->ge & 15) << 16);
+        return STEP_OK;
+    }
+    case T_MSR: {
+        thumb_cpu *c = x->c;
+        uint32_t v = c->r[d->rn];
+        if (d->imm & 2) { c->n = (v >> 31) & 1; c->z = (v >> 30) & 1; c->c = (v >> 29) & 1; c->v = (v >> 28) & 1; c->q = (v >> 27) & 1; }
+        if (d->imm & 1) c->ge = (v >> 16) & 15;
+        return STEP_OK;
+    }
     case T_MRC: case T_MCR: {
         // Only the thread ID registers (c13, c0, opc2 2 = TPIDRURW, 3 = TPIDRURO) exist.
         uint32_t reg = d->imm & 0xff0f; // opc1, crn, crm kept; opc2 handled below

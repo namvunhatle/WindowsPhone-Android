@@ -347,8 +347,16 @@ static void decode_branch_misc(uint16_t hw1, uint16_t hw2, thumb_insn *d)
             d->op = T_NOP; // nop.w and other hints
         } else if (hw1 == 0xf3bf && (hw2 & 0xff00) == 0x8f00 && BITS(hw2, 7, 4) >= 2 && BITS(hw2, 7, 4) <= 6) {
             d->op = BITS(hw2, 7, 4) == 2 ? T_CLREX : T_NOP; // clrex; dsb, dmb, isb
+        } else if (hw1 == 0xf3ef && (hw2 & 0xf0ff) == 0x8000) {
+            d->op = T_MRS; // mrs rd, apsr/cpsr
+            d->rd = (uint8_t)BITS(hw2, 11, 8);
+            if (d->rd >= 13) unsupported(d);
+        } else if ((hw1 & 0xfff0) == 0xf380 && (hw2 & 0xf3ff) == 0x8000 && BITS(hw2, 11, 10) != 0 && BITS(hw1, 3, 0) < 13) {
+            d->op = T_MSR; // msr apsr_<nzcvq|g|nzcvqg>, rn
+            d->rn = (uint8_t)BITS(hw1, 3, 0);
+            d->imm = (int32_t)(((BITS(hw2, 11, 11)) << 1) | BITS(hw2, 10, 10));
         } else {
-            unsupported(d); // msr, mrs, udf.w, ...
+            unsupported(d); // other msr/mrs, udf.w, ...
         }
         break;
     case 1: case 3: { // b.w, bl

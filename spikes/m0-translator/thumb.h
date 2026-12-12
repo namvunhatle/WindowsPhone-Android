@@ -24,6 +24,7 @@ enum thumb_op {
     T_LDR, T_LDRB, T_LDRH, T_LDRSB, T_LDRSH, T_STR, T_STRB, T_STRH, T_LDRD, T_STRD,
     T_LDM, T_STM,
     T_LDREX, T_LDREXB, T_LDREXH, T_STREX, T_STREXB, T_STREXH, T_CLREX, T_LDREXD, T_STREXD,
+    T_MRS, T_MSR,                             // apsr read/write; msr imm = mask (bit1 nzcvq, bit0 ge)
     T_MRC, T_MCR,                             // coprocessor 15 register transfers; imm = opc1<<12 | crn<<8 | opc2<<4 | crm
     T_NOP,
     T_UNSUPPORTED,                            // valid encoding outside the supported subset
