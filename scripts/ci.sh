@@ -42,7 +42,12 @@ else
   echo "ok: no Microsoft binaries tracked"
 fi
 
-# TODO(M0): build and run the spike tests here once spikes/ has code.
+# Spikes: build and run on the host (needs clang, lld and qemu-user; CI installs them).
+if command -v clang >/dev/null 2>&1 && { command -v qemu-aarch64-static || command -v qemu-aarch64; } >/dev/null 2>&1; then
+  make -s -C spikes/m0-probe test >/dev/null && echo "ok: spikes/m0-probe"
+else
+  echo "warn: clang or qemu-user missing, skipping spikes (install them to run the full check)"
+fi
 
 if [ "$fail" -ne 0 ]; then
   exit 1
