@@ -2108,6 +2108,7 @@ typedef struct {
     uint64_t deadline;          // virtual ns, NT_FOREVER = none
     int nwait, wait_obj[MAX_WAIT], wait_all;
     int port;                   // WK_PORT, WK_FACTORY: the completion port object
+    uint32_t cap;               // WK_FACTORY: capacity (in packets) of the buffer out[0]
     uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*; WK_ALPC message*, length*, request id (0: any); WK_CONNECT message*, length*
     int obj;                    // the thread's own object
     int fac, fresh;             // worker thread of this factory; has not asked for work yet
@@ -2612,6 +2613,22 @@ static void worker_result(uint32_t returned, uint32_t deferred, uint32_t count)
     if (deferred && in_guest(deferred, 16)) memset(K.cpu.mem + deferred, 0, 16);
 }
 
+// Trace aid (-t): show what a worker thread gets back from NtWaitForWorkViaWorkerFactory (the whole packet buffer).
+static void worker_trace(const thread *t, uint32_t buf, uint32_t cap, uint32_t returned, const char *what)
+{
+    const uint8_t *mem = t == &thr[cur] ? K.cpu.mem : t->cpu.mem;
+
+    if (!K.trace || !buf || !in_guest(buf, 16)) return;
+    fprintf(stderr, "nt-boot: worker wait %s tid %#x packets %#x capacity %u returned %u:", what, t->tid, buf, cap, returned);
+    for (uint32_t i = 0; i < cap && i < 8 && in_guest(buf + 16 * i, 16); i++) {
+        uint32_t w[4];
+
+        memcpy(w, mem + buf + 16 * i, 16);
+        fprintf(stderr, " [%u: %x %x %x %x]", i, w[0], w[1], w[2], w[3]);
+    }
+    fputc('\n', stderr);
+}
+
 static void fill_packet(const thread *t, const ioq_packet *pk)
 {
     if (t->wait == WK_PORT) {
@@ -2621,6 +2638,7 @@ static void fill_packet(const thread *t, const ioq_packet *pk)
     } else {                                   // worker: FILE_IO_COMPLETION_INFORMATION, packets returned, no deferred work
         if (in_guest(t->out[0], 16)) { wr32(t->out[0], pk->key); wr32(t->out[0] + 4, pk->apc); wr32(t->out[0] + 8, pk->status); wr32(t->out[0] + 12, pk->info); }
         worker_result(t->out[1], t->out[2], 1);
+        worker_trace(t, t->out[0], t->cap, 1, "packet");
     }
 }
 
@@ -2768,10 +2786,12 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
     (void)k;
     if (fi < 0) return STATUS_INVALID_HANDLE;
     thr[cur].fresh = 0;
+    thr[cur].cap = arg(2);
     if (!ioq_count(objs[facs[fi].port].q) && facs[fi].credits) {      // a release is waiting: an empty packet
         facs[fi].credits--;
         if (in_guest(arg(1), 16)) memset(K.cpu.mem + arg(1), 0, 16);
         worker_result(arg(3), arg(4), 1);   // the release packet: all zero
+        worker_trace(&thr[cur], arg(1), arg(2), 1, "release");
         return STATUS_SUCCESS;
     }
     return take_packet(&objs[facs[fi].port], WK_FACTORY, arg(1), arg(3), arg(4), 0);
