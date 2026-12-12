@@ -22,6 +22,11 @@ STUB(NtAlpcAcceptConnectPort, 16)
 STUB(NtAlpcSetInformation, 17)
 STUB(NtCreateIoCompletion, 18)
 STUB(NtRemoveIoCompletion, 19)
+STUB(NtCreateMutant, 20)
+STUB(NtReleaseMutant, 21)
+STUB(NtCreateSemaphore, 22)
+STUB(NtReleaseSemaphore, 23)
+STUB(NtWaitForMultipleObjects, 24)
 
 // LdrInitializeThunk(context): the real one finishes with NtContinue(context).
 STUB(LdrInitializeThunk, 2)
