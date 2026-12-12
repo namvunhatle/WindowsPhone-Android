@@ -1,6 +1,6 @@
 # Handoff: M1 in progress (2026-12-13, smss stage)
 
-Where the project is, how the current work loop runs, and what to do next. Written so a new session can continue without the old conversation.
+Where the project is, how the current work runs, and what to do next. Written so a new session can continue without the old conversation.
 
 ## State
 
