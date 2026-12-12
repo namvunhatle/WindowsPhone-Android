@@ -423,7 +423,45 @@ static uint32_t sys_query_system_information(kernel *k)
     return len < need ? 0xC0000004u : STATUS_SUCCESS;
 }
 
+// NtQueryVirtualMemory(process, address, class, buffer, length, return length *)
+static uint32_t sys_query_virtual_memory(kernel *k)
+{
+    uint32_t addr = arg(1), cls = arg(2), buf = arg(3), len = arg(4), ret = arg(5);
+    const module *m = NULL;
+
+    (void)k;
+    if (!in_guest(addr, 1)) return 0xC000000Du; // STATUS_INVALID_PARAMETER
+    for (int i = 0; i < K.nmods; i++)
+        if (addr >= K.mods[i].base && addr < K.mods[i].base + K.mods[i].size) m = &K.mods[i];
+    if (cls == 6) { // MemoryImageInformation: ImageBase, SizeOfImage, ImageFlags
+        if (len < 12 || !in_guest(buf, 12)) return 0xC0000004u;
+        if (!m) return 0xC0000141u; // STATUS_INVALID_ADDRESS
+        wr32(buf, m->base);
+        wr32(buf + 4, m->size);
+        wr32(buf + 8, 0);
+        if (ret) wr32(ret, 12);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 0) { // MemoryBasicInformation
+        uint32_t page = addr & ~0xfffu, end = m ? m->base + m->size : page + 0x1000;
+
+        if (len < 28 || !in_guest(buf, 28)) return 0xC0000004u;
+        wr32(buf, page);                         // BaseAddress
+        wr32(buf + 4, m ? m->base : page);       // AllocationBase
+        wr32(buf + 8, 4);                        // AllocationProtect: PAGE_READWRITE
+        wr32(buf + 12, end - page);              // RegionSize
+        wr32(buf + 16, 0x1000);                  // State: MEM_COMMIT
+        wr32(buf + 20, 4);                       // Protect
+        wr32(buf + 24, m ? 0x1000000 : 0x20000); // Type: MEM_IMAGE or MEM_PRIVATE
+        if (ret) wr32(ret, 28);
+        return STATUS_SUCCESS;
+    }
+    fprintf(stderr, "nt-boot: NtQueryVirtualMemory class %u not handled\n", cls);
+    return STATUS_INVALID_INFO_CLASS;
+}
+
 static const svc_impl impls[] = {
+    { "NtQueryVirtualMemory", sys_query_virtual_memory },
     { "NtQueryPerformanceCounter", sys_query_performance_counter },
     { "NtQuerySystemInformation", sys_query_system_information },
     { "NtClose", sys_close },

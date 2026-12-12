@@ -309,6 +309,24 @@ static thumb_step exec_mem(ctx *x)
         if (!mem_write(c, addr, 4, c->r[d->rd]) || !mem_write(c, addr + 4, 4, c->r[d->rs])) return STEP_MEM_FAULT;
         if (d->wb) c->r[d->rn] = off_addr;
         return STEP_OK;
+    case T_LDREXD: {
+        uint32_t v2;
+        if (!mem_read(c, base, 4, &v) || !mem_read(c, base + 4, 4, &v2)) return STEP_MEM_FAULT;
+        c->excl_valid = 1;
+        c->excl_addr = base;
+        c->r[d->rd] = v;
+        c->r[d->rs] = v2;
+        return STEP_OK;
+    }
+    case T_STREXD:
+        if (c->excl_valid && c->excl_addr == base) {
+            if (!mem_write(c, base, 4, c->r[d->rm]) || !mem_write(c, base + 4, 4, c->r[d->rs])) return STEP_MEM_FAULT;
+            c->r[d->rd] = 0;
+        } else {
+            c->r[d->rd] = 1;
+        }
+        c->excl_valid = 0;
+        return STEP_OK;
     case T_LDREX: case T_LDREXB: case T_LDREXH:
         addr = base + d->imm;
         if (!mem_read(c, addr, size, &v)) return STEP_MEM_FAULT;

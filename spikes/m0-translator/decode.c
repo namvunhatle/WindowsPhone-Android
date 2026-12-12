@@ -382,6 +382,14 @@ static void decode_dual_exclusive(uint16_t hw1, uint16_t hw2, thumb_insn *d)
             d->rm = (uint8_t)BITS(hw2, 3, 0);
         } else if (l && (op3 == 4 || op3 == 5)) {
             d->op = op3 == 4 ? T_LDREXB : T_LDREXH;
+        } else if (l && op3 == 7) {
+            d->op = T_LDREXD;                       // rd = Rt, rs = Rt2
+            d->rs = (uint8_t)BITS(hw2, 11, 8);
+        } else if (!l && op3 == 7) {
+            d->op = T_STREXD;                       // rd = status, rm = Rt, rs = Rt2
+            d->rd = (uint8_t)BITS(hw2, 3, 0);
+            d->rm = (uint8_t)rt;
+            d->rs = (uint8_t)BITS(hw2, 11, 8);
         } else {
             unsupported(d);
         }

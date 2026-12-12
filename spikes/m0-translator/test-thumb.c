@@ -450,6 +450,31 @@ static void test_cp15(void)
     CHECK(thumb_run_one(&c) == STEP_UNSUPPORTED, "other cp15 registers are unsupported");
 }
 
+// ldrexd r6, r7, [r0] ; strexd r2, r4, r5, [r0] ; strexd r3, r4, r5, [r0]
+static void test_exclusive_dword(void)
+{
+    static uint8_t mem[MEM_SIZE];
+    thumb_cpu c;
+    static const uint16_t code[] = { 0xe8d0, 0x677f, 0xe8c0, 0x4572, 0xe8c0, 0x4573 };
+    uint32_t lo, hi;
+
+    memset(&c, 0, sizeof c);
+    memcpy(mem + CODE_ADDR, code, sizeof code);
+    c.mem = mem;
+    c.mem_size = sizeof mem;
+    c.r[15] = CODE_ADDR;
+    c.r[0] = 0x2000;
+    c.r[4] = 0x11111111;
+    c.r[5] = 0x22222222;
+    memcpy(mem + 0x2000, "\x78\x56\x34\x12\xf0\xde\xbc\x9a", 8);
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[6] == 0x12345678 && c.r[7] == 0x9abcdef0, "ldrexd");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[2] == 0, "strexd succeeds after ldrexd");
+    memcpy(&lo, mem + 0x2000, 4);
+    memcpy(&hi, mem + 0x2004, 4);
+    CHECK(lo == 0x11111111 && hi == 0x22222222, "strexd stored both words");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[3] == 1, "strexd fails without a monitor");
+}
+
 int main(void)
 {
     test_decoder();
@@ -457,6 +482,7 @@ int main(void)
     test_executor();
     test_executor_random();
     test_cp15();
+    test_exclusive_dword();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
