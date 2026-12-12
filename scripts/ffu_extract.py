@@ -145,12 +145,21 @@ def extract_dlls(img, outdir):
     if not sz:
         raise FfuError("7-Zip not found (macOS: brew install sevenzip)")
     os.makedirs(outdir, exist_ok=True)
+    # Names are matched case-insensitively against the image listing (the file is e.g. KernelBase.dll).
+    listing = subprocess.run([sz, "l", "-slt", "-ba", img], capture_output=True, text=True, errors="replace").stdout
+    paths = {}
+    for line in listing.splitlines():
+        if line.startswith("Path = "):
+            paths[line[7:].replace("\\", "/").lower()] = line[7:]
     for name in DLLS:
-        subprocess.run([sz, "e", "-y", "-o" + outdir, img, "Windows/System32/" + name],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        p = os.path.join(outdir, name)
-        if os.path.exists(p):
-            print("%s  %s" % (hashlib.sha256(open(p, "rb").read()).hexdigest(), name))
+        real = paths.get("windows/system32/" + name)
+        if real:
+            subprocess.run([sz, "e", "-y", "-o" + outdir, img, real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = os.path.join(outdir, os.path.basename(real)) if real else None
+        if p and os.path.exists(p):
+            if os.path.basename(p) != name:
+                os.replace(p, os.path.join(outdir, name))
+            print("%s  %s" % (hashlib.sha256(open(os.path.join(outdir, name), "rb").read()).hexdigest(), name))
         else:
             print("missing: %s" % name, file=sys.stderr)
 
