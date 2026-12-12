@@ -7,6 +7,14 @@ Microsoft binaries are proprietary. This repo is public: **never commit them**.
 Final W10M build: **15254.603** (KB4535289, 2020-01-14, v1709).
 Devices: Lumia 950 (RM-1104/RM-1105/RM-1118) and 950 XL (RM-1085/RM-1116).
 
+## Quick start (macOS/Linux)
+Nam accepted build 10586 (not the final 15254.603) for now:
+
+    scripts/fetch-w10m-ffu.sh   # downloads Lumia 950 RM-1104 10586 FFU (~2.8 GB) to firmware/
+
+The URL comes from the Internet Archive listing (file seen by the maintainer);
+it could not be fetched from CI/cloud. FFU -> DLL extraction on macOS is still TODO.
+
 ## Direct download sources (UNVERIFIED from CI/cloud: hosts were unreachable)
 WDRT is Windows-only. On macOS, fetch the `.ffu` directly with `curl -L -C - -o firmware/<name>.ffu <url>`:
 - Internet Archive collection `W10M_FFUs`, e.g.
