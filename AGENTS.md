@@ -30,7 +30,7 @@ The master session plans, writes the brief and reviews; the worker (`ocgo-worker
 
 ## Unattended runs (optional)
 
-`scripts/auto-loop.sh` runs rounds of a headless Claude Code session on the Mac, each starting from `docs/handoff-m1.md`. With `AUTO_MERGE=1` it squash-merges PRs from `claude/auto-*` branches whose diff is only under `spikes/` and `docs/` and whose checks pass; everything else stays open for review. Stop it with `touch ~/auto-loop-logs/STOP`. `scripts/ci.sh` rejects pasted byte dumps and instruction traces of firmware code, which keeps the clean-room rule even when nobody reviews the diff. Read the header of the script before using it: the session runs without permission prompts.
+`scripts/auto-loop.sh` runs rounds of a headless Claude Code session on the Mac, each starting from `docs/handoff-m1.md`. With `AUTO_MERGE=1` it squash-merges PRs from `claude/auto-*` branches whose diff is only under `spikes/` and `docs/` and whose checks pass; everything else stays open for review. Each round starts with `scripts/boot-report.sh` (nt-boot on the real files, report plus a stop signature); the loop stops when the signature does not change for `MAX_STALL` rounds or `MAX_HOURS` run out, and tells the session to use `ocgo-worker` for firmware-free jobs. Watch `~/auto-loop-logs/status`. Stop it with `touch ~/auto-loop-logs/STOP`. `scripts/ci.sh` rejects pasted byte dumps and instruction traces of firmware code, which keeps the clean-room rule even when nobody reviews the diff. Read the header of the script before using it: the session runs without permission prompts.
 
 ## Hard rules
 
