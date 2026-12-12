@@ -208,7 +208,7 @@ static void build_peb_mem(uint8_t *mem, uint32_t image_base)
 static void build_process(const char *image_path, uint32_t exe_base, uint32_t ntdll_base)
 {
     uint32_t p = PARAMS, env;
-    static const char env_block[] = "Path=C:\\Windows\\System32";
+    static const char env_block[] = "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32";
 
     (void)ntdll_base;
     // Environment block: NAME=value\0 ... \0\0 in UTF-16.
