@@ -27,6 +27,9 @@ STUB(NtReleaseMutant, 21)
 STUB(NtCreateSemaphore, 22)
 STUB(NtReleaseSemaphore, 23)
 STUB(NtWaitForMultipleObjects, 24)
+STUB(NtOpenProcessToken, 25)
+STUB(NtOpenProcessTokenEx, 26)
+STUB(NtAdjustPrivilegesToken, 27)
 
 // LdrInitializeThunk(context): the real one finishes with NtContinue(context).
 STUB(LdrInitializeThunk, 2)

@@ -81,7 +81,7 @@ def extract_with_fake_7z(img, d):
         p = os.path.join(out, name)  # "config/SYSTEM" lands in the config/ subdirectory
         assert os.path.isfile(p), "missing after extraction: " + name
         assert open(p, "rb").read() == ("fake " + name).encode(), name
-    for name in ("basesrv.dll", "winsrv.dll", "conkbd.dll"):
+    for name in ("csrsrv.dll", "basesrv.dll", "winsrv.dll", "conkbd.dll"):
         assert name in printed.getvalue(), "not extracted: " + name
     return out
 

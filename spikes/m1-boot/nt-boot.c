@@ -1608,13 +1608,29 @@ static uint32_t sys_open_section(kernel *k) { (void)k; return ob_open(2, OB_SECT
 // read, for example to verify a checksum, not run); the view is remembered so NtQueryVirtualMemory can describe it.
 static int resolve_unbound(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr)
 {
-    (void)ctx; (void)dll; (void)name; (void)ordinal;
-    *addr = 0;
-    return 0;
+    (void)ctx; (void)dll; (void)name; (void)ordinal; (void)addr;
+    return PE_RESOLVE_KEEP;                                // the loader in the guest snaps the imports
 }
 
 static module views[16];
 static int nviews;
+static void fill_image_information(uint32_t at, const char *host);
+
+// Is [base, base+size) free in the running process: inside guest memory and clear of its loaded modules and views?
+static int range_free(uint32_t base, uint32_t size)
+{
+    const process *p = curp();
+
+    if (!base || !in_guest(base, size)) return 0;
+    // The NtAllocateVirtualMemory arena is handed out later, so a view inside it would be overwritten (and would
+    // overwrite the process heap): only the space outside it is "free" for a fixed base.
+    if (base < HEAP_END && base + size > HEAP_START) return 0;
+    for (int i = 0; i < p->nmods; i++)
+        if (base < p->mods[i].base + p->mods[i].size && p->mods[i].base < base + size) return 0;
+    for (int i = 0; i < nviews; i++)
+        if (base < views[i].base + views[i].size && views[i].base < base + size) return 0;
+    return 1;
+}
 
 static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
 {
@@ -1626,7 +1642,11 @@ static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
 
     if (!file) return 0xC0000128u;                          // STATUS_FILE_INVALID
     if (pe_probe(file, len, &info) != PE_OK) { free(file); return 0xC000007Bu; } // STATUS_INVALID_IMAGE_FORMAT
-    if (!(base = guest_alloc(info.size_of_image))) { free(file); return 0xC0000017u; }
+    // At the caller's base when it names one, else at the image's own base when that is free (the guest loader then
+    // needs no relocation), else anywhere (pe_map relocates).
+    base = rd32(pbase);
+    if (!range_free(base, info.size_of_image)) base = range_free(info.image_base, info.size_of_image) ? info.image_base : 0;
+    if (!base && !(base = guest_alloc(info.size_of_image))) { free(file); return 0xC0000017u; }
     rc = pe_map(file, len, K.cpu.mem + base, info.size_of_image, base, resolve_unbound, NULL);
     free(file);
     if (rc != PE_OK) { fprintf(stderr, "nt-boot: image view of \"%s\": pe_map status %d\n", o->host, rc); return 0xC000007Bu; }
@@ -1637,6 +1657,29 @@ static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
     }
     wr32(pbase, base);
     wr32(pview, (info.size_of_image + 0xfff) & ~0xfffu);
+    return STATUS_SUCCESS;
+}
+
+// NtQuerySection(section, class, buffer, length, return length *): class 0 SectionBasicInformation (BaseAddress,
+// AllocationAttributes, MaximumSize) and class 1 SectionImageInformation (what the loader reads for an image section).
+static uint32_t sys_query_section(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t cls = arg(1), buf = arg(2), len = arg(3), ret = arg(4), need = cls == 1 ? 0x30 : 0x10;
+
+    (void)k;
+    if (!o || o->type != OB_SECTION) return STATUS_INVALID_HANDLE;
+    if (cls != 0 && cls != 1) return STATUS_INVALID_INFO_CLASS;
+    if (ret && in_guest(ret, 4)) wr32(ret, need);
+    if (len < need || !in_guest(buf, need)) return 0xC0000004u;           // STATUS_INFO_LENGTH_MISMATCH
+    if (cls == 1) {
+        if (!o->image || !o->host[0]) return 0xC000007Bu;                // not an image section
+        fill_image_information(buf, o->host);
+        return STATUS_SUCCESS;
+    }
+    memset(K.cpu.mem + buf, 0, 0x10);
+    wr32(buf + 4, o->image ? 0x1000000u : 0x8000000u);                    // SEC_IMAGE or SEC_COMMIT
+    wr32(buf + 8, o->size);
     return STATUS_SUCCESS;
 }
 
@@ -1779,6 +1822,19 @@ static uint32_t copy_process_parameters(process *p, uint32_t src)
     return 0;
 }
 
+// Imports of an image mapped by NtCreateUserProcess: bind what is already loaded in the new process (ntdll.dll) and keep
+// the rest as the file has them (hint/name RVAs; writing 0 hid the descriptor from the loader). The kernel does not resolve imports either; ntdll's loader loads the other DLLs
+// (csrss.exe imports CSRSRV.dll, for one) through the file and section calls and snaps the import table itself.
+static int resolve_import_lenient(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr)
+{
+    process *p = ctx;
+    module *m = find_module_in(p, dll);
+
+    (void)ordinal;
+    if (!m || !name || !(*addr = pe_export(p->mem + m->base, m->size, m->base, name))) return PE_RESOLVE_KEEP;
+    return 0;
+}
+
 // Map a PE file into a process, at its preferred base, and record it as a module for import resolution.
 static uint32_t map_image_into(process *p, const char *host, const char *name)
 {
@@ -1805,7 +1861,7 @@ static uint32_t map_image_into(process *p, const char *host, const char *name)
     m->size = info.size_of_image;
     m->entry = info.entry_rva ? m->base + info.entry_rva : 0;
     p->nmods++;
-    rc = pe_map(file, len, p->mem + m->base, m->size, m->base, resolve_import, p);
+    rc = pe_map(file, len, p->mem + m->base, m->size, m->base, resolve_import_lenient, p);
     free(file);
     return rc == PE_OK ? info.image_base : 0xC000007Bu;
 }
@@ -1834,6 +1890,34 @@ static uint32_t attr_image_name(uint32_t al, char *out, size_t n)
         }
     }
     return 0;
+}
+
+// SECTION_IMAGE_INFORMATION (32-bit, 0x30 bytes), the "image information" output attribute of NtCreateUserProcess. The
+// caller (RtlCreateUserProcess) hands it on to the session manager, which refuses a new process whose SubSystemType is
+// not one it knows (0 gave STATUS_NO_SUCH_PACKAGE). Filled from the PE headers.
+static void fill_image_information(uint32_t at, const char *host)
+{
+    struct pe_info info;
+    size_t len;
+    uint8_t *file = slurp(host, &len);
+
+    memset(K.cpu.mem + at, 0, 0x30);
+    if (!file) return;
+    if (pe_probe(file, len, &info) == PE_OK) {
+        wr32(at + 0x00, info.entry_rva ? info.image_base + info.entry_rva : 0);       // TransferAddress
+        wr32(at + 0x08, info.stack_reserve);                                          // MaximumStackSize
+        wr32(at + 0x0c, info.stack_commit);                                           // CommittedStackSize
+        wr32(at + 0x10, info.subsystem);                                              // SubSystemType
+        wr32(at + 0x14, (uint32_t)info.subsys_major << 16 | info.subsys_minor);       // SubSystemVersion: minor, major
+        wr32(at + 0x18, (uint32_t)info.os_minor << 16 | info.os_major);               // OperatingSystemVersion: major, minor
+        wr16(at + 0x1c, info.characteristics);                                        // ImageCharacteristics
+        wr16(at + 0x1e, info.dll_characteristics);                                    // DllCharacteristics
+        wr16(at + 0x20, info.machine);                                                // Machine
+        K.cpu.mem[at + 0x22] = 1;                                                     // ImageContainsCode
+        wr32(at + 0x28, (uint32_t)len);                                               // ImageFileSize
+        wr32(at + 0x2c, info.checksum);                                               // CheckSum
+    }
+    free(file);
 }
 
 // NtCreateUserProcess(ProcessHandle *, ThreadHandle *, process access, thread access, process OA, thread OA,
@@ -1934,7 +2018,7 @@ static uint32_t sys_create_user_process(kernel *k)
                 wr32(val, p->pid); wr32(val + 4, thread_id_of(ti));
                 if (ret && in_guest(ret, 4)) wr32(ret, 8);
             } else if (attr == 6 && in_guest(val, 0x30)) {
-                memset(K.cpu.mem + val, 0, 0x30);
+                fill_image_information(val, host);
                 if (ret && in_guest(ret, 4)) wr32(ret, 0x30);
             }
         }
@@ -1953,7 +2037,6 @@ fail:
 static uint32_t sys_status_object_name_not_found(kernel *k) { (void)k; return STATUS_OBJECT_NAME_NOT_FOUND; }
 static uint32_t sys_status_not_supported(kernel *k) { (void)k; return 0xC00000BBu; }
 static uint32_t sys_status_not_found(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
-static uint32_t sys_status_no_token(kernel *k) { (void)k; return 0xC000007Cu; }
 
 // NtOpenThreadToken(thread, access, open as self, handle *): a token object exists, so code that impersonates an
 // ALPC client and then inspects its token can continue. The token's identity and groups are not modelled.
@@ -2069,6 +2152,20 @@ static int process_of_handle(uint32_t h)
     o = ob_from_handle(h);
     return o && o->type == OB_PROCESS ? (int)o->aux : -1;
 }
+
+// NtOpenProcessToken(process, access, handle *) and NtOpenProcessTokenEx(process, access, attributes, handle *): the
+// same token object as for threads, so RtlAcquirePrivilege/RtlAdjustPrivilege work for the current process. Failing
+// here (STATUS_NO_TOKEN) made the session's child smss report that status as its exit code, which the parent turns into
+// the 0xC000021A "initial session process terminated" hard error. Its identity is not modelled (see TokenStatistics).
+static uint32_t open_process_token(uint32_t handle_ptr)
+{
+    if (process_of_handle(arg(0)) < 0) return STATUS_INVALID_HANDLE;
+    if (!in_guest(handle_ptr, 4)) return STATUS_ACCESS_VIOLATION;
+    if (token_obj < 0) token_obj = ob_add(OB_TOKEN, "", NULL);
+    return put_handle(handle_ptr, token_obj);
+}
+static uint32_t sys_open_process_token(kernel *k) { (void)k; return open_process_token(arg(2)); }
+static uint32_t sys_open_process_token_ex(kernel *k) { (void)k; return open_process_token(arg(3)); }
 
 static uint32_t sys_query_information_process(kernel *k)
 {
@@ -2271,6 +2368,7 @@ typedef struct {
     int nwait, wait_obj[MAX_WAIT], wait_all;
     int port;                   // WK_PORT, WK_FACTORY: the completion port object
     uint32_t cap;               // WK_FACTORY: capacity (in packets) of the buffer out[0]
+    uint32_t attrs;             // WK_ALPC: the receive message attributes buffer (0: none)
     uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*; WK_ALPC message*, length*, request id (0: any); WK_CONNECT message*, length*
     int obj;                    // the thread's own object
     int fac, fresh;             // worker thread of this factory; has not asked for work yet
@@ -2986,6 +3084,7 @@ typedef struct {
     int parent;                        // server communication ports: the connection port that accepted them
     int comp;                          // associated IO completion port object, -1 none
     uint32_t key;                      // its completion key
+    uint32_t ctx;                      // server communication ports: the PortContext given to NtAlpcAcceptConnectPort
     amsg q[ALPC_QMAX];
     unsigned head, n;
 } alpcp;
@@ -3008,7 +3107,33 @@ static int alpc_pend_take(uint32_t id)
 }
 
 // Write message m into thread i's buffer `buf` (length in `lenp`). 0 or STATUS_BUFFER_TOO_SMALL.
-static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, const amsg *m)
+static uint32_t alpc_seq;
+
+// The Context message attribute (ALPC_CONTEXT_ATTR: PortContext, MessageContext, Sequence, MessageId, CallbackId; 20
+// bytes in a 32-bit process), when the receive attributes buffer has room for it: it sits after the 8-byte header and
+// after the larger-numbered attributes that were allocated (security 12 bytes, data view 16 bytes). smss reads the
+// PortContext of a request from it (the pointer it passed to NtAlpcAcceptConnectPort); a NULL one is refused.
+static void alpc_write_context(uint8_t *mem, uint32_t attrs, const amsg *m)
+{
+    uint32_t alloc, valid, off = 8, ctx = 0;
+
+    if (!attrs || attrs + 8 > GUEST_SIZE) return;
+    memcpy(&alloc, mem + attrs, 4);
+    if (!(alloc & 0x20000000u)) return;
+    if (alloc & 0x80000000u) off += 12;
+    if (alloc & 0x40000000u) off += 16;
+    if (attrs + off + 20 > GUEST_SIZE) return;
+    if (m->type == ALPC_REQUEST && m->from >= 0 && ap[m->from].peer >= 0) ctx = ap[ap[m->from].peer].ctx;
+    memset(mem + attrs + off, 0, 20);
+    memcpy(mem + attrs + off, &ctx, 4);                // PortContext; MessageContext stays 0
+    { uint32_t seq = ++alpc_seq; memcpy(mem + attrs + off + 8, &seq, 4); }
+    memcpy(mem + attrs + off + 12, &m->id, 4);         // MessageId
+    memcpy(&valid, mem + attrs + 4, 4);
+    valid |= 0x20000000u;
+    memcpy(mem + attrs + 4, &valid, 4);
+}
+
+static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs, const amsg *m)
 {
     uint8_t *mem = thread_mem(i);
     uint32_t total = ALPC_HDR + m->len, cap;
@@ -3027,6 +3152,7 @@ static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, const amsg *m)
     memcpy(mem + buf + 12, &m->tid, 4);
     memcpy(mem + buf + 16, &m->id, 4);
     memcpy(mem + buf + ALPC_HDR, m->data, m->len);
+    alpc_write_context(mem, attrs, m);
     return 0;
 }
 
@@ -3053,7 +3179,7 @@ static int alpc_waiter(int po, uint32_t id)
 
 static void alpc_to_waiter(int i, const amsg *m)
 {
-    wake(i, alpc_deliver(i, thr[i].out[0], thr[i].out[1], m));
+    wake(i, alpc_deliver(i, thr[i].out[0], thr[i].out[1], thr[i].attrs, m));
 }
 
 // Queue a message on port po: a waiting receiver gets it at once, otherwise it waits in the queue and the port's
@@ -3187,6 +3313,7 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
         alpc_new(sp, 2);
         ap[sp].peer = client;
         ap[sp].parent = (int)(cp - objs);
+        ap[sp].ctx = arg(5);                                             // PortContext, handed back with every request
         ap[client].peer = sp;
         ap[sp].comp = ap[cp - objs].comp;                                // communication ports report to the same completion port
         ap[sp].key = ap[cp - objs].key;
@@ -3195,7 +3322,7 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
         if (ci >= 0) {
             alpc_read(reqmsg, &reply);
             reply.type = 0;
-            alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], &reply);    // the reply data returns in the client's connection message
+            alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], 0, &reply);    // the reply data returns in the client's connection message
             wake(ci, STATUS_SUCCESS);
         }
     } else {
@@ -3256,7 +3383,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
                 t->state = TS_BLOCKED;
                 t->wait = WK_ALPC;
                 t->port = po;
-                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id;
+                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id; t->attrs = arg(6);
                 return SVC_BLOCKED;
             }
         } else if (ap[po].kind == 2) {                                   // reply from the server
@@ -3278,7 +3405,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
         uint32_t st;
 
         if (alpc_pop(po, &m)) {
-            if ((st = alpc_deliver(cur, recv, lenp, &m))) return st;
+            if ((st = alpc_deliver(cur, recv, lenp, arg(6), &m))) return st;
             return STATUS_SUCCESS;
         }
         t->deadline = deadline_from(arg(7));
@@ -3286,7 +3413,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
         t->state = TS_BLOCKED;
         t->wait = WK_ALPC;
         t->port = po;
-        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0;
+        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0; t->attrs = arg(6);
         return SVC_BLOCKED;
     }
     return STATUS_SUCCESS;
@@ -3401,8 +3528,8 @@ static const svc_impl impls[] = {
     { "NtQueryInformationJobObject", sys_status_access_denied },
     { "NtOpenThreadToken", sys_open_thread_token },
     { "NtOpenThreadTokenEx", sys_open_thread_token },
-    { "NtOpenProcessToken", sys_status_no_token },
-    { "NtOpenProcessTokenEx", sys_status_no_token },
+    { "NtOpenProcessToken", sys_open_process_token },
+    { "NtOpenProcessTokenEx", sys_open_process_token_ex },
     { "NtCreateSemaphore", sys_create_semaphore },
     { "NtOpenSemaphore", sys_open_semaphore },
     { "NtReleaseSemaphore", sys_release_semaphore },
@@ -3439,6 +3566,7 @@ static const svc_impl impls[] = {
     { "NtQueryVolumeInformationFile", sys_query_volume_information_file },
     { "NtOpenSection", sys_open_section },
     { "NtCreateSection", sys_create_section },
+    { "NtQuerySection", sys_query_section },
     { "NtDuplicateObject", sys_duplicate_object },
     { "NtQueryDirectoryObject", sys_query_directory_object },
     { "NtAlpcSetInformation", sys_alpc_set_information },
