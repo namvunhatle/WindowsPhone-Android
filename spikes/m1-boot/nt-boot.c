@@ -529,6 +529,7 @@ static const svc_impl impls[] = {
     { "NtQueryInformationProcess", sys_query_information_process },
     { "NtOpenKey", sys_not_found },
     { "NtOpenKeyEx", sys_not_found },
+    { "NtOpenDirectoryObject", sys_not_found }, // no \KnownDlls: the loader maps DLLs from files
 };
 
 static void report(const char *what)
