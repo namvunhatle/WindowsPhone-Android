@@ -20,7 +20,8 @@ import subprocess
 import sys
 
 DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", "cmd.exe",
-        "c_1252.nls", "c_437.nls", "l_intl.nls"]  # the NLS tables ntdll expects the kernel to map (code pages and casing)
+        "c_1252.nls", "c_437.nls", "l_intl.nls",  # the NLS tables ntdll expects the kernel to map (code pages and casing)
+        "config/SYSTEM"]                           # the SYSTEM registry hive, read by smss (goes to <dir>/config/)
 
 
 class FfuError(Exception):
@@ -153,14 +154,18 @@ def extract_dlls(img, outdir):
         if line.startswith("Path = "):
             paths[line[7:].replace("\\", "/").lower()] = line[7:]
     for name in DLLS:
-        real = paths.get("windows/system32/" + name)
+        real = paths.get("windows/system32/" + name.lower())
+        sub = os.path.dirname(name)                       # "config" for the registry hive, "" for the rest
+        where = os.path.join(outdir, sub) if sub else outdir
+        base = os.path.basename(name)
         if real:
-            subprocess.run([sz, "e", "-y", "-o" + outdir, img, real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        p = os.path.join(outdir, os.path.basename(real)) if real else None
+            os.makedirs(where, exist_ok=True)
+            subprocess.run([sz, "e", "-y", "-o" + where, img, real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = os.path.join(where, os.path.basename(real)) if real else None
         if p and os.path.exists(p):
-            if os.path.basename(p) != name:
-                os.replace(p, os.path.join(outdir, name))
-            print("%s  %s" % (hashlib.sha256(open(os.path.join(outdir, name), "rb").read()).hexdigest(), name))
+            if os.path.basename(p) != base:
+                os.replace(p, os.path.join(where, base))
+            print("%s  %s" % (hashlib.sha256(open(os.path.join(where, base), "rb").read()).hexdigest(), name))
         else:
             print("missing: %s" % name, file=sys.stderr)
 

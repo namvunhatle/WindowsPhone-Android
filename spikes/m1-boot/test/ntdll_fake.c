@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fake ntdll.dll for testing nt-boot without firmware: the entry points the kernel needs plus three stubs.
+// Fake ntdll.dll for testing nt-boot without firmware: the entry points the kernel needs plus a few stubs.
 #define STUB(name, num) \
     __declspec(dllexport) __attribute__((naked)) long name(void) { __asm__ volatile("movw r12, #" #num "\n\tsvc #1\n\tbx lr"); }
 
@@ -7,6 +7,14 @@ STUB(NtTerminateProcess, 1)
 STUB(NtContinue, 2)
 STUB(NtAllocateVirtualMemory, 3)
 STUB(NtDisplayString, 4) // deliberately not implemented by the kernel
+STUB(NtCreateEvent, 5)
+STUB(NtSetEvent, 6)
+STUB(NtWaitForSingleObject, 7)
+STUB(NtCreateThreadEx, 8)
+STUB(NtTerminateThread, 9)
+STUB(NtDelayExecution, 10)
+STUB(NtAlertThreadByThreadId, 11)
+STUB(NtWaitForAlertByThreadId, 12)
 
 // LdrInitializeThunk(context): the real one finishes with NtContinue(context).
 STUB(LdrInitializeThunk, 2)

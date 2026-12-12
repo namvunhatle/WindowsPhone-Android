@@ -19,7 +19,7 @@ enum thumb_op {
     T_PAR, T_SEL, T_QADD, T_QSUB, T_QDADD, T_QDSUB, T_SSAT, T_USAT,
     T_SMULXY, T_SMULWY, T_SMUAD, T_SMUSD, T_SMMUL, T_SMMLS, T_USAD8, T_SMLALXY,
     // Branches.
-    T_B, T_BL, T_BX, T_BLX, T_CBZ, T_CBNZ, T_TBB, T_TBH, T_IT, T_SVC,
+    T_B, T_BL, T_BX, T_BLX, T_CBZ, T_CBNZ, T_TBB, T_TBH, T_IT, T_SVC, T_UDF,
     // Memory.
     T_LDR, T_LDRB, T_LDRH, T_LDRSB, T_LDRSH, T_STR, T_STRB, T_STRH, T_LDRD, T_STRD,
     T_LDM, T_STM,
@@ -60,7 +60,8 @@ typedef enum {
     STEP_MEM_FAULT,    // access outside guest memory, `fault_addr` is set
     STEP_UNSUPPORTED,  // instruction outside the supported subset (VFP, NEON, system, ...)
     STEP_ARM_STATE,    // branch to an ARM-state address (bit 0 clear)
-    STEP_BKPT
+    STEP_BKPT,
+    STEP_UDF           // 16-bit udf executed, pc already advanced, `svc_imm` holds the immediate: the host decides what it means
 } thumb_step;
 
 typedef struct {

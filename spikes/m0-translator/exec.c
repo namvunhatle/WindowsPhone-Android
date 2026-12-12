@@ -519,6 +519,9 @@ static thumb_step execute(ctx *x)
     case T_B: case T_BL: case T_BX: case T_BLX: case T_CBZ: case T_CBNZ: case T_TBB: case T_TBH: case T_IT:
     case T_SVC:
         return exec_branch(x);
+    case T_UDF:
+        x->c->svc_imm = x->d->imm;
+        return STEP_UDF;
     case T_PAR: case T_SEL: case T_QADD: case T_QSUB: case T_QDADD: case T_QDSUB: case T_SSAT: case T_USAT:
     case T_SMULXY: case T_SMULWY: case T_SMUAD: case T_SMUSD: case T_SMMUL: case T_SMMLS: case T_USAD8: case T_SMLALXY:
         return exec_dsp(x);

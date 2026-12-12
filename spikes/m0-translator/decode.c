@@ -209,7 +209,7 @@ static void decode16(uint16_t h, thumb_insn *d)
     case 0x1a: case 0x1b: { // conditional branch, svc
         unsigned cond = BITS(h, 11, 8);
         if (cond == 0xf) { d->op = T_SVC; d->imm = imm8; }
-        else if (cond == 0xe) unsupported(d); // udf
+        else if (cond == 0xe) { d->op = T_UDF; d->imm = imm8; }
         else { d->op = T_B; d->cond = (uint8_t)cond; d->imm = sext(imm8 << 1, 9); }
         break;
     }

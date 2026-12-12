@@ -11,8 +11,10 @@
 //   instructions in that instruction-count range (pc, encoding, r0-r5), and with -w also dumps 48 bytes at addr
 //
 // Exit codes: the NtTerminateProcess status & 0xff; 124 instruction limit; 125 unimplemented system
-// call; 126 loader error, fault or unsupported instruction.
+// call; 126 loader error, fault or unsupported instruction; 127 every thread is blocked for good.
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +23,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "hive.h"
+#include "hostfs.h"
+#include "ioq.h"
+#include "ntime.h"
 #include "pe.h"
 #include "thumb.h"
 
@@ -69,6 +75,7 @@ struct kernel {
     uint64_t itrace_from, itrace_to;  // -i from,to: trace instructions in that count range
     uint32_t watch;     // -w addr: report every change of the 32-bit word there
     uint32_t full_status;
+    uint32_t ntdll_base, rtl_start, ldr_init;   // for starting new threads
     struct { uint32_t num, a[4], result, lr; } ring[48];
     unsigned ring_n;
 };
@@ -332,11 +339,95 @@ static void dump_ring(void)
     }
 }
 
-// Read the ObjectName of an OBJECT_ATTRIBUTES (ARM32: Length, RootDirectory, ObjectName *, Attributes, ...) as ASCII.
-static void oa_name(uint32_t oa, char *out, size_t n)
-{
-    uint32_t us = in_guest(oa, 12) ? rd32(oa + 8) : 0;
+// ---- object manager --------------------------------------------------------------------------
+// A small object namespace: directories, events, symbolic links and ports, found by full path
+// (case-insensitive), and a handle table pointing into it. Files, sections and registry keys come later.
 
+enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_OTHER };
+#define MAX_OBJECTS 512
+#define MAX_HANDLES 1024
+#define HANDLE_BASE 0x100u
+
+typedef struct { char name[128]; uint32_t type; uint8_t *data; uint32_t len; } ovval;   // a registry value written by the program
+
+typedef struct {
+    int type;
+    char name[192];     // full path in the object namespace ("" for anonymous objects and open files)
+    char target[192];   // symbolic link target; for a file the NT path it was opened with
+    int signaled;
+    uint32_t aux;       // key: offset in its hive
+    int fd, is_dir;     // file: host descriptor (-1 for the virtual devices)
+    uint64_t pos;       // file position
+    char host[512];     // file: host path
+    uint64_t size;      // section: size in bytes
+    int image;          // section: created from an executable image (SEC_IMAGE)
+    ovval *ov;          // key: values added or replaced in memory, on top of the hive
+    int nov;
+    int auto_reset;     // event: synchronization event (releases one waiter and resets)
+    ioq *q;             // completion port: queued packets
+    int fac;            // worker factory: index in facs[]
+} object;
+
+static void wake_check(void);   // threads section: something was signaled
+static object objs[MAX_OBJECTS];
+static int nobjs;
+static int handle_obj[MAX_HANDLES]; // object index + 1, 0 = free; handle value = HANDLE_BASE + 4 * slot
+
+static int ob_find(const char *path)
+{
+    for (int i = 0; i < nobjs; i++)
+        if (objs[i].name[0] && !strcasecmp(objs[i].name, path)) return i;
+    return -1;
+}
+
+static int ob_add(int type, const char *path, const char *target)
+{
+    if (nobjs == MAX_OBJECTS) return -1;
+    memset(&objs[nobjs], 0, sizeof objs[nobjs]);
+    objs[nobjs].fd = -1;
+    objs[nobjs].type = type;
+    snprintf(objs[nobjs].name, sizeof objs[nobjs].name, "%s", path);
+    snprintf(objs[nobjs].target, sizeof objs[nobjs].target, "%s", target ? target : "");
+    return nobjs++;
+}
+
+static uint32_t ob_handle(int obj)
+{
+    for (int i = 0; i < MAX_HANDLES; i++)
+        if (!handle_obj[i]) { handle_obj[i] = obj + 1; return HANDLE_BASE + 4u * (uint32_t)i; }
+    return 0;
+}
+
+// The low two bits of a handle are tag bits the kernel ignores (ntdll sets them, for example, on file handles).
+static int handle_slot(uint32_t h)
+{
+    uint32_t slot = ((h & ~3u) - HANDLE_BASE) / 4;
+
+    return (h & ~3u) < HANDLE_BASE || slot >= MAX_HANDLES || !handle_obj[slot] ? -1 : (int)slot;
+}
+
+static object *ob_from_handle(uint32_t h)
+{
+    int slot = handle_slot(h);
+
+    return slot < 0 ? NULL : &objs[handle_obj[slot] - 1];
+}
+
+static void ob_seed(void)
+{
+    // What exists before smss runs. smss creates \Windows, \RPC Control, \Sessions and the rest itself.
+    // \KnownDlls is created by smss on a real system, but this ntdll refuses to start without it.
+    static const char *dirs[] = { "\\", "\\KnownDlls", "\\Device", "\\KernelObjects", "\\ObjectTypes", "\\Driver", "\\GLOBAL??", "\\??" };
+
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) ob_add(OB_DIR, dirs[i], NULL);
+    ob_add(OB_LINK, "\\KnownDlls\\KnownDllPath", "C:\\Windows\\System32");
+    ob_add(OB_LINK, "\\SystemRoot", "\\Device\\BootDevice\\Windows");
+    objs[ob_add(OB_EVENT, "\\Device\\VolumesSafeForWriteAccess", NULL)].signaled = 1;
+}
+
+// Read the ObjectName of an OBJECT_ATTRIBUTES (ARM32: Length, RootDirectory, ObjectName *, Attributes, ...) as ASCII.
+static void ustr_read(uint32_t us, char *out, size_t n)
+{
     out[0] = 0;
     if (!us || !in_guest(us, 8)) return;
     {
@@ -347,87 +438,1042 @@ static void oa_name(uint32_t oa, char *out, size_t n)
     }
 }
 
-// NtOpenDirectoryObject(handle *, access, OBJECT_ATTRIBUTES *): only the directories ntdll's loader expects exist.
-static uint32_t sys_open_directory_object(kernel *k)
+static void oa_name(uint32_t oa, char *out, size_t n) { ustr_read(in_guest(oa, 12) ? rd32(oa + 8) : 0, out, n); }
+
+// Full path of an OBJECT_ATTRIBUTES: ObjectName, made absolute with its RootDirectory handle. 0 on success, else a status.
+static uint32_t oa_path(uint32_t oa, char *out, size_t n)
 {
-    char name[128];
-    uint32_t ph = arg(0);
+    char name[192];
+    uint32_t root = in_guest(oa, 12) ? rd32(oa + 4) : 0;
 
-    (void)k;
-    oa_name(arg(2), name, sizeof name);
-    fprintf(stderr, "nt-boot: NtOpenDirectoryObject \"%s\"\n", name);
-    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
-    if (!strcasecmp(name, "\\KnownDlls") || !strcasecmp(name, "\\KnownDlls32") || !strcasecmp(name, "\\BaseNamedObjects")) {
-        wr32(ph, 0x40);
-        return STATUS_SUCCESS;
-    }
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-// Symbolic links under \KnownDlls: the loader asks where the known DLLs live.
-static const char *link_target(uint32_t root, const char *name)
-{
-    if (root == 0x40 && (!strcasecmp(name, "KnownDllPath") || !strcasecmp(name, "KnownDllPath32"))) return "C:\\Windows\\System32";
-    return NULL;
-}
-
-// NtOpenSymbolicLinkObject(handle *, access, OBJECT_ATTRIBUTES *)
-static uint32_t sys_open_symbolic_link_object(kernel *k)
-{
-    char name[128];
-    uint32_t ph = arg(0), oa = arg(2);
-
-    (void)k;
     oa_name(oa, name, sizeof name);
-    fprintf(stderr, "nt-boot: NtOpenSymbolicLinkObject root=%#x \"%s\"\n", rd32(oa + 4), name);
+    if (!root) { snprintf(out, n, "%s", name); return 0; }
+    {
+        object *r = ob_from_handle(root);
+
+        if (!r) return STATUS_INVALID_HANDLE;
+        const char *base = r->type == OB_FILE && r->target[0] ? r->target : r->name; // an open file or directory is named by its NT path
+
+        snprintf(out, n, "%s%s%s", base, !strcmp(base, "\\") || name[0] == '\\' ? "" : "\\", name);
+    }
+    return 0;
+}
+
+static uint32_t put_handle(uint32_t ph, int obj)
+{
+    uint32_t h;
+
     if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
-    if (!link_target(rd32(oa + 4), name)) return STATUS_OBJECT_NAME_NOT_FOUND;
-    wr32(ph, 0x41);
+    if (obj < 0 || !(h = ob_handle(obj))) return 0xC000009Au; // STATUS_INSUFFICIENT_RESOURCES
+    wr32(ph, h);
     return STATUS_SUCCESS;
 }
+
+// Open an existing object of `type` by its OBJECT_ATTRIBUTES (oa argument index `oa_arg`).
+static uint32_t ob_open(unsigned oa_arg, int type, const char *what)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(oa_arg), path, sizeof path);
+    int o;
+
+    if (st) return st;
+    o = ob_find(path);
+    fprintf(stderr, "nt-boot: %s \"%s\"%s\n", what, path, o < 0 ? " (not found)" : "");
+    if (o < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (objs[o].type != type) return 0xC0000024u; // STATUS_OBJECT_TYPE_MISMATCH
+    return put_handle(arg(0), o);
+}
+
+// Create an object of `type` (oa argument index `oa_arg`): anonymous when there is no name. An existing name gives
+// a handle to the existing object and STATUS_OBJECT_NAME_EXISTS.
+static uint32_t ob_create(unsigned oa_arg, int type, const char *what)
+{
+    char path[384] = "";
+    uint32_t oa = arg(oa_arg), st;
+    int o;
+
+    if (oa && in_guest(oa, 12) && rd32(oa + 8)) {
+        if ((st = oa_path(oa, path, sizeof path))) return st;
+        if ((o = ob_find(path)) >= 0) {
+            fprintf(stderr, "nt-boot: %s \"%s\" (exists)\n", what, path);
+            if (objs[o].type != type) return 0xC0000024u;
+            st = put_handle(arg(0), o);
+            return st ? st : 0x40000000u; // STATUS_OBJECT_NAME_EXISTS
+        }
+        fprintf(stderr, "nt-boot: %s \"%s\"\n", what, path);
+    }
+    return put_handle(arg(0), ob_add(type, path, NULL));
+}
+
+static uint32_t sys_open_directory_object(kernel *k) { (void)k; return ob_open(2, OB_DIR, "NtOpenDirectoryObject"); }
+static uint32_t sys_open_symbolic_link_object(kernel *k) { (void)k; return ob_open(2, OB_LINK, "NtOpenSymbolicLinkObject"); }
+static uint32_t sys_open_event(kernel *k) { (void)k; return ob_open(2, OB_EVENT, "NtOpenEvent"); }
+static uint32_t sys_create_event(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_EVENT, "NtCreateEvent"), h = in_guest(arg(0), 4) ? rd32(arg(0)) : 0;
+    object *o = h ? ob_from_handle(h) : NULL;
+
+    (void)k;
+    if (o && st == STATUS_SUCCESS) { o->auto_reset = arg(3) == 1; o->signaled = arg(4) != 0; } // EventType 1 = synchronization, then InitialState
+    return st;
+}
+// NtCreateDirectoryObject(handle *, access, OBJECT_ATTRIBUTES *): an existing name is a collision, as in the kernel.
+static uint32_t sys_create_directory_object(kernel *k)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(2), path, sizeof path);
+
+    (void)k;
+    if (st) return st;
+    if (ob_find(path) >= 0) {
+        fprintf(stderr, "nt-boot: NtCreateDirectoryObject \"%s\" (collision)\n", path);
+        return 0xC0000035u; // STATUS_OBJECT_NAME_COLLISION
+    }
+    fprintf(stderr, "nt-boot: NtCreateDirectoryObject \"%s\"\n", path);
+    return put_handle(arg(0), ob_add(OB_DIR, path, NULL));
+}
+
+// NtCreateSymbolicLinkObject(handle *, access, OBJECT_ATTRIBUTES *, UNICODE_STRING *target)
+static uint32_t sys_create_symbolic_link_object(kernel *k)
+{
+    char path[384], target[192];
+    uint32_t st = oa_path(arg(2), path, sizeof path);
+
+    (void)k;
+    if (st) return st;
+    if (ob_find(path) >= 0) return 0xC0000035u;
+    ustr_read(arg(3), target, sizeof target);
+    fprintf(stderr, "nt-boot: NtCreateSymbolicLinkObject \"%s\" -> \"%s\"\n", path, target);
+    return put_handle(arg(0), ob_add(OB_LINK, path, target));
+}
+
+static uint32_t sys_create_object(kernel *k) { (void)k; return ob_create(2, OB_OTHER, "NtCreate*"); }
+static uint32_t sys_alpc_create_port(kernel *k) { (void)k; return ob_create(1, OB_PORT, "NtAlpcCreatePort"); }
+
+// NtSetEvent / NtResetEvent / NtClearEvent (handle, previous state *)
+static uint32_t event_state(unsigned set)
+{
+    object *o = ob_from_handle(arg(0));
+
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->type != OB_EVENT) return 0xC0000024u;
+    if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), (uint32_t)o->signaled);
+    o->signaled = (int)set;
+    if (set) wake_check();
+    return STATUS_SUCCESS;
+}
+static uint32_t sys_set_event(kernel *k) { (void)k; return event_state(1); }
+static uint32_t sys_reset_event(kernel *k) { (void)k; return event_state(0); }
 
 // NtQuerySymbolicLinkObject(handle, UNICODE_STRING *target, ULONG *length)
 static uint32_t sys_query_symbolic_link_object(kernel *k)
 {
-    uint32_t h = arg(0), us = arg(1), plen = arg(2), cap, buf;
-    const char *t = h == 0x41 ? "C:\\Windows\\System32" : NULL;
+    object *o = ob_from_handle(arg(0));
+    uint32_t us = arg(1), plen = arg(2), cap, buf;
     size_t n;
 
     (void)k;
-    if (!t) return STATUS_INVALID_HANDLE;
+    if (!o || o->type != OB_LINK) return STATUS_INVALID_HANDLE;
     if (!in_guest(us, 8)) return STATUS_ACCESS_VIOLATION;
-    n = strlen(t) * 2;
+    n = strlen(o->target) * 2;
     cap = K.cpu.mem[us + 2] | K.cpu.mem[us + 3] << 8;
     buf = rd32(us + 4);
     if (plen && in_guest(plen, 4)) wr32(plen, (uint32_t)n + 2);
     if (cap < n || !in_guest(buf, n)) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
-    for (size_t i = 0; i < strlen(t); i++) wr16(buf + 2 * (uint32_t)i, (uint16_t)(unsigned char)t[i]);
+    for (size_t i = 0; i < strlen(o->target); i++) wr16(buf + 2 * (uint32_t)i, (uint16_t)(unsigned char)o->target[i]);
     wr16(us, (uint16_t)n);
     return STATUS_SUCCESS;
 }
 
-// Placeholder objects (events, mutants, semaphores): a unique handle value and nothing behind it yet.
-static uint32_t next_handle = 0x100;
-
-static uint32_t sys_create_object(kernel *k)
+static uint32_t sys_close(kernel *k)
 {
+    int slot = handle_slot(arg(0));
+
     (void)k;
-    if (!in_guest(arg(0), 4)) return STATUS_ACCESS_VIOLATION;
-    wr32(arg(0), next_handle);
-    next_handle += 4;
+    if (slot < 0) return STATUS_INVALID_HANDLE;
+    handle_obj[slot] = 0;
     return STATUS_SUCCESS;
 }
 
-// NtOpenFile / NtOpenSection: log the name for now and report not found, to see what the loader asks for.
-static uint32_t sys_open_logged(kernel *k)
+// ---- registry ---------------------------------------------------------------------------------
+// Read-only view of the SYSTEM hive from <dir>/config/SYSTEM (extracted from the firmware), mounted at
+// \Registry\Machine\System with CurrentControlSet pointing at the control set named by Select\Current.
+// Keys created by the program live in the object table with no hive behind them (empty); writes are accepted and dropped.
+
+static hive sys_hive;
+static int sys_hive_state; // 0 not tried, 1 loaded, -1 missing
+
+static int reg_hive_ready(void)
 {
-    char name[256];
+    char path[512];
+    size_t len;
+    uint8_t *b;
+
+    if (sys_hive_state) return sys_hive_state > 0;
+    sys_hive_state = -1;
+    snprintf(path, sizeof path, "%s/config/SYSTEM", K.dir);
+    if (!(b = slurp(path, &len))) { fprintf(stderr, "nt-boot: warning: config/SYSTEM not found next to ntdll.dll, the registry is empty\n"); return 0; }
+    if (hive_open(&sys_hive, b, len)) { fprintf(stderr, "nt-boot: warning: config/SYSTEM is not a registry hive\n"); free(b); return 0; }
+    sys_hive_state = 1;
+    return 1;
+}
+
+// Offset of the key at `path` (absolute, \Registry\Machine\System\...) in the SYSTEM hive, 0 when it does not exist.
+static uint32_t reg_find(const char *path)
+{
+    static const char prefix[] = "\\Registry\\Machine\\System";
+    char comp[256];
+    uint32_t key;
+    const char *p;
+
+    if (strncasecmp(path, prefix, sizeof prefix - 1) != 0 || (path[sizeof prefix - 1] && path[sizeof prefix - 1] != '\\')) return 0;
+    if (!reg_hive_ready()) return 0;
+    key = hive_root(&sys_hive);
+    for (p = path + sizeof prefix - 1; *p;) {
+        size_t n;
+
+        while (*p == '\\') p++;
+        if (!*p) break;
+        for (n = 0; p[n] && p[n] != '\\' && n + 1 < sizeof comp; n++) comp[n] = p[n];
+        comp[n] = 0;
+        p += n;
+        if (key == hive_root(&sys_hive) && !strcasecmp(comp, "CurrentControlSet")) {
+            hive_value v;
+            uint32_t sel = hive_find_subkey(&sys_hive, key, "Select"), cur = 1;
+
+            if (sel && hive_find_value(&sys_hive, sel, "Current", &v) == 0 && v.data && v.len == 4)
+                cur = (uint32_t)v.data[0] | (uint32_t)v.data[1] << 8 | (uint32_t)v.data[2] << 16 | (uint32_t)v.data[3] << 24;
+            snprintf(comp, sizeof comp, "ControlSet%03u", cur);
+        }
+        if (!(key = hive_find_subkey(&sys_hive, key, comp))) return 0;
+    }
+    return key;
+}
+
+static uint32_t reg_object(const char *path, uint32_t key, int *created)
+{
+    int o = ob_find(path);
+
+    *created = 0;
+    if (o >= 0) return objs[o].type == OB_KEY ? (uint32_t)o + 1 : 0;
+    if ((o = ob_add(OB_KEY, path, NULL)) < 0) return 0;
+    objs[o].aux = key;
+    *created = 1;
+    return (uint32_t)o + 1;
+}
+
+// ---- values and subkeys kept in memory: written by the program, or seeded where the kernel would build them ----
+
+static ovval *ov_find(object *o, const char *name)
+{
+    for (int i = 0; i < o->nov; i++)
+        if (!strcasecmp(o->ov[i].name, name)) return &o->ov[i];
+    return NULL;
+}
+
+static void ov_set(object *o, const char *name, uint32_t type, const uint8_t *data, uint32_t len)
+{
+    ovval *v = ov_find(o, name);
+
+    if (!v) {
+        o->ov = realloc(o->ov, (size_t)(o->nov + 1) * sizeof *o->ov);
+        v = &o->ov[o->nov++];
+        memset(v, 0, sizeof *v);
+        snprintf(v->name, sizeof v->name, "%s", name);
+    }
+    free(v->data);
+    v->data = malloc(len ? len : 1);
+    memcpy(v->data, data, len);
+    v->type = type;
+    v->len = len;
+}
+
+static void ov_set_str(object *o, const char *name, const char *text)
+{
+    uint8_t buf[512] = {0};
+    size_t n = strlen(text);
+
+    for (size_t i = 0; i < n && i < 250; i++) buf[2 * i] = (uint8_t)text[i];
+    ov_set(o, name, 1, buf, (uint32_t)(2 * (n < 250 ? n : 250) + 2));
+}
+
+static void ov_set_dword(object *o, const char *name, uint32_t v)
+{
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+
+    ov_set(o, name, 4, b, 4);
+}
+
+static hive_value ov_as_value(const ovval *v)
+{
+    hive_value h = {0};
+
+    snprintf(h.name, sizeof h.name, "%s", v->name);
+    h.type = v->type;
+    h.data = v->data;
+    h.len = v->len;
+    return h;
+}
+
+static int key_hive_values(const object *o)
+{
+    hive_key_info info = {0};
+
+    if (o->aux && reg_hive_ready() && hive_key_info_get(&sys_hive, o->aux, &info) == 0) return (int)info.values;
+    return 0;
+}
+
+// Value `index` of a key: the hive's values first, then the in-memory ones the hive does not have.
+static int key_value_at(const object *o, uint32_t index, hive_value *out)
+{
+    int nh = key_hive_values(o);
+    hive_value tmp;
+
+    if ((int)index < nh) {
+        if (hive_value_at(&sys_hive, o->aux, index, out) != 0) return -1;
+        for (int i = 0; i < o->nov; i++)       // a value written by the program shadows the hive's
+            if (!strcasecmp(o->ov[i].name, out->name)) { *out = ov_as_value(&o->ov[i]); break; }
+        return 0;
+    }
+    index -= (uint32_t)nh;
+    for (int i = 0; i < o->nov; i++) {
+        if (nh && o->aux && hive_find_value(&sys_hive, o->aux, o->ov[i].name, &tmp) == 0) continue;
+        if (index-- == 0) { *out = ov_as_value(&o->ov[i]); return 0; }
+    }
+    return -1;
+}
+
+static int key_find_value(const object *o, const char *name, hive_value *out)
+{
+    ovval *v = ov_find((object *)o, name);
+
+    if (v) { *out = ov_as_value(v); return 0; }
+    return o->aux && reg_hive_ready() && hive_find_value(&sys_hive, o->aux, name, out) == 0 ? 0 : -1;
+}
+
+// Keys created in memory (no hive behind them) directly below `parent`.
+static int key_overlay_child(const object *parent, uint32_t index, char *name, size_t n)
+{
+    size_t pl = strlen(parent->name);
+
+    for (int i = 0; i < nobjs; i++) {
+        const object *c = &objs[i];
+
+        if (c->type != OB_KEY || c->aux || c == parent || strncasecmp(c->name, parent->name, pl) != 0 || c->name[pl] != '\\' || strchr(c->name + pl + 1, '\\'))
+            continue;
+        if (index-- == 0) { snprintf(name, n, "%s", c->name + pl + 1); return 0; }
+    }
+    return -1;
+}
+
+static uint32_t key_overlay_children(const object *parent)
+{
+    char name[8];
+    uint32_t n = 0;
+
+    while (key_overlay_child(parent, n, name, sizeof name) == 0) n++;
+    return n;
+}
+
+static uint32_t sys_open_key(kernel *k)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(2), path, sizeof path), key, o;
+    int created;
 
     (void)k;
-    oa_name(arg(2), name, sizeof name);
-    fprintf(stderr, "nt-boot: open root=%#x \"%s\" access=%#x\n", rd32(arg(2) + 4), name, arg(1));
+    if (st) return st;
+    key = reg_find(path);
+    if (!key && ob_find(path) < 0) {
+        if (K.trace || strncasecmp(path, "\\Registry\\Machine\\System", 24) != 0)
+            fprintf(stderr, "nt-boot: NtOpenKey \"%s\" (not found)\n", path);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    o = reg_object(path, key, &created);
+    return o ? put_handle(arg(0), (int)o - 1) : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+// NtCreateKey(handle *, access, OBJECT_ATTRIBUTES *, title index, class *, options, disposition *)
+static uint32_t sys_create_key(kernel *k)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(2), path, sizeof path), key, o, disp = 1;
+    int created;
+
+    (void)k;
+    if (st) return st;
+    key = reg_find(path);
+    o = reg_object(path, key, &created);
+    if (!o) return 0xC000009Au;
+    if (key || !created) disp = 2; // REG_OPENED_EXISTING_KEY
+    else fprintf(stderr, "nt-boot: NtCreateKey \"%s\" (new, empty)\n", path);
+    if (arg(6) && in_guest(arg(6), 4)) wr32(arg(6), disp);
+    return put_handle(arg(0), (int)o - 1);
+}
+
+static object *key_from_handle(uint32_t h)
+{
+    object *o = ob_from_handle(h);
+
+    return o && o->type == OB_KEY ? o : NULL;
+}
+
+// Copy `need` bytes of `buf` to the guest with the registry's overflow rules; `min` is the fixed header size.
+static uint32_t reg_return(const uint8_t *buf, uint32_t need, uint32_t min, uint32_t out, uint32_t len, uint32_t ret)
+{
+    if (ret && in_guest(ret, 4)) wr32(ret, need);
+    if (len < min) return 0xC0000023u;                   // STATUS_BUFFER_TOO_SMALL
+    if (!in_guest(out, len < need ? len : need)) return STATUS_ACCESS_VIOLATION;
+    memcpy(K.cpu.mem + out, buf, len < need ? len : need);
+    return len < need ? 0x80000005u : STATUS_SUCCESS;     // STATUS_BUFFER_OVERFLOW
+}
+
+static void put_wide(uint8_t *dst, const char *s)
+{
+    for (size_t i = 0; s[i]; i++) { dst[2 * i] = (uint8_t)s[i]; dst[2 * i + 1] = 0; }
+}
+
+static void p32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+// Compose a KEY_VALUE_*_INFORMATION record for `v`.
+static uint32_t reg_value_info(const hive_value *v, uint32_t cls, uint32_t out, uint32_t len, uint32_t ret)
+{
+    uint8_t buf[17000 + 600] = {0};
+    uint32_t nlen = (uint32_t)strlen(v->name) * 2, dlen = v->data ? v->len : 0, need, min;
+
+    if (dlen > 17000) dlen = 17000;
+    switch (cls) {
+    case 0: // KeyValueBasicInformation: TitleIndex, Type, NameLength, Name
+        need = 12 + nlen; min = 12;
+        p32(buf + 4, v->type); p32(buf + 8, nlen); put_wide(buf + 12, v->name);
+        break;
+    case 1: { // KeyValueFullInformation: TitleIndex, Type, DataOffset, DataLength, NameLength, Name, Data
+        uint32_t doff = (20 + nlen + 3) & ~3u;
+
+        need = doff + dlen; min = 20;
+        p32(buf + 4, v->type); p32(buf + 8, doff); p32(buf + 12, dlen); p32(buf + 16, nlen); put_wide(buf + 20, v->name);
+        if (dlen) memcpy(buf + doff, v->data, dlen);
+        break;
+    }
+    case 2: // KeyValuePartialInformation: TitleIndex, Type, DataLength, Data
+        need = 12 + dlen; min = 12;
+        p32(buf + 4, v->type); p32(buf + 8, dlen);
+        if (dlen) memcpy(buf + 12, v->data, dlen);
+        break;
+    case 4: // KeyValuePartialInformationAlign64: Type, DataLength, Data
+        need = 8 + dlen; min = 8;
+        p32(buf, v->type); p32(buf + 4, dlen);
+        if (dlen) memcpy(buf + 8, v->data, dlen);
+        break;
+    default:
+        fprintf(stderr, "nt-boot: registry value information class %u not handled\n", cls);
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    return reg_return(buf, need, min, out, len, ret);
+}
+
+// NtQueryValueKey(key, ValueName *, class, buffer, length, result length *)
+static uint32_t sys_query_value_key(kernel *k)
+{
+    object *o = key_from_handle(arg(0));
+    char name[256];
+    hive_value v;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    ustr_read(arg(1), name, sizeof name);
+    if (key_find_value(o, name, &v) != 0) {
+        if (K.trace) fprintf(stderr, "nt-boot: NtQueryValueKey \"%s\" value \"%s\" (not found)\n", o->name, name);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    return reg_value_info(&v, arg(2), arg(3), arg(4), arg(5));
+}
+
+// NtEnumerateValueKey(key, index, class, buffer, length, result length *)
+static uint32_t sys_enumerate_value_key(kernel *k)
+{
+    object *o = key_from_handle(arg(0));
+    hive_value v;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (key_value_at(o, arg(1), &v) != 0) return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
+    return reg_value_info(&v, arg(2), arg(3), arg(4), arg(5));
+}
+
+// KEY_BASIC_INFORMATION / KEY_NODE_INFORMATION for the key at `key`, named `name`.
+static uint32_t reg_key_node(uint32_t key, const char *name, uint32_t cls, uint32_t out, uint32_t len, uint32_t ret)
+{
+    uint8_t buf[600] = {0};
+    hive_key_info info = {0};
+    uint32_t nlen = (uint32_t)strlen(name) * 2, need, min, hdr = cls == 0 ? 16 : 24;
+
+    if (nlen > 512) nlen = 512;
+    if (cls != 0 && cls != 1) { fprintf(stderr, "nt-boot: registry key information class %u not handled\n", cls); return STATUS_INVALID_INFO_CLASS; }
+    if (key) hive_key_info_get(&sys_hive, key, &info);
+    p32(buf, (uint32_t)info.last_write); p32(buf + 4, (uint32_t)(info.last_write >> 32));
+    if (cls == 0) p32(buf + 12, nlen);
+    else p32(buf + 20, nlen);
+    put_wide(buf + hdr, name);
+    need = hdr + nlen; min = hdr;
+    return reg_return(buf, need, min, out, len, ret);
+}
+
+// NtEnumerateKey(key, index, class, buffer, length, result length *)
+static uint32_t sys_enumerate_key(kernel *k)
+{
+    object *o = key_from_handle(arg(0));
+    char name[256];
+    uint32_t sub;
+    hive_key_info info = {0};
+    uint32_t nh = 0;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+
+    if (o->aux && reg_hive_ready() && hive_key_info_get(&sys_hive, o->aux, &info) == 0) nh = info.subkeys;
+    if (arg(1) < nh && (sub = hive_subkey(&sys_hive, o->aux, arg(1)))) {
+        hive_key_name(&sys_hive, sub, name, sizeof name);
+        return reg_key_node(sub, name, arg(2), arg(3), arg(4), arg(5));
+    }
+    if (arg(1) >= nh && key_overlay_child(o, arg(1) - nh, name, sizeof name) == 0) return reg_key_node(0, name, arg(2), arg(3), arg(4), arg(5));
+    return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
+}
+
+// NtQueryKey(key, class, buffer, length, result length *)
+static uint32_t sys_query_key(kernel *k)
+{
+    object *o = key_from_handle(arg(0));
+    uint32_t cls = arg(1);
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (cls == 0 || cls == 1) {
+        const char *last = strrchr(o->name, '\\');
+
+        return reg_key_node(o->aux, last ? last + 1 : o->name, cls, arg(2), arg(3), arg(4));
+    }
+    if (cls == 2) { // KeyFullInformation
+        uint8_t buf[48] = {0};
+        hive_key_info info = {0};
+
+        if (o->aux && reg_hive_ready()) hive_key_info_get(&sys_hive, o->aux, &info);
+        info.subkeys += key_overlay_children(o);
+        for (int i = 0; i < o->nov; i++) {
+            uint32_t nl = (uint32_t)strlen(o->ov[i].name) * 2;
+
+            info.values += !(o->aux && reg_hive_ready() && hive_find_value(&sys_hive, o->aux, o->ov[i].name, &(hive_value){0}) == 0);
+            if (nl > info.max_value_name) info.max_value_name = nl;
+            if (o->ov[i].len > info.max_value_data) info.max_value_data = o->ov[i].len;
+        }
+        p32(buf, (uint32_t)info.last_write); p32(buf + 4, (uint32_t)(info.last_write >> 32));
+        p32(buf + 12, 44);
+        p32(buf + 20, info.subkeys); p32(buf + 24, info.max_subkey_name); p32(buf + 32, info.values);
+        p32(buf + 36, info.max_value_name); p32(buf + 40, info.max_value_data);
+        return reg_return(buf, 44, 44, arg(2), arg(3), arg(4));
+    }
+    if (cls == 3) { // KeyNameInformation: NameLength, Name
+        uint8_t buf[800] = {0};
+        uint32_t nlen = (uint32_t)strlen(o->name) * 2;
+
+        if (nlen > 768) nlen = 768;
+        p32(buf, nlen);
+        put_wide(buf + 4, o->name);
+        return reg_return(buf, 4 + nlen, 4, arg(2), arg(3), arg(4));
+    }
+    fprintf(stderr, "nt-boot: NtQueryKey class %u not handled\n", cls);
+    return STATUS_INVALID_INFO_CLASS;
+}
+
+
+// Keys the kernel builds at boot from the hardware it finds (volatile: they are not in any hive).
+static object *seed_key(const char *path)
+{
+    int o = ob_find(path);
+
+    if (o < 0) o = ob_add(OB_KEY, path, NULL);
+    return o < 0 ? NULL : &objs[o];
+}
+
+static void reg_seed(void)
+{
+    static const char *plain[] = { "\\Registry\\Machine\\Hardware", "\\Registry\\Machine\\Hardware\\Description", "\\Registry\\Machine\\Hardware\\DeviceMap",
+                                   "\\Registry\\Machine\\Hardware\\ResourceMap", "\\Registry\\Machine\\Hardware\\Description\\System\\CentralProcessor" };
+    object *o;
+
+    for (size_t i = 0; i < sizeof plain / sizeof *plain; i++) seed_key(plain[i]);
+    if ((o = seed_key("\\Registry\\Machine\\Hardware\\Description\\System"))) {
+        ov_set_str(o, "Identifier", "ARM processor family");
+        ov_set_dword(o, "Component Information", 0);
+    }
+    if ((o = seed_key("\\Registry\\Machine\\Hardware\\Description\\System\\CentralProcessor\\0"))) {
+        ov_set_str(o, "Identifier", "ARM Family 8 Model 1 Revision 0");
+        ov_set_str(o, "ProcessorNameString", "ARM Cortex-A57");
+        ov_set_str(o, "VendorIdentifier", "ARM");
+        ov_set_dword(o, "~MHz", 1958);
+        ov_set_dword(o, "FeatureSet", 0);
+    }
+}
+
+// NtSetValueKey(key, ValueName *, title index, type, data, data size): kept in memory only, never written to the hive.
+static uint32_t sys_set_value_key(kernel *k)
+{
+    object *o = key_from_handle(arg(0));
+    char name[256];
+    uint32_t len = arg(5);
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (len > 65536 || (len && !in_guest(arg(4), len))) return STATUS_ACCESS_VIOLATION;
+    ustr_read(arg(1), name, sizeof name);
+    ov_set(o, name, arg(3), K.cpu.mem + arg(4), len);
+    return STATUS_SUCCESS;
+}
+
+// NtDeleteValueKey / NtFlushKey: accepted.
+static uint32_t sys_registry_write(kernel *k)
+{
+    object *o = key_from_handle(arg(0));
+
+    (void)k;
+    return o ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+// Files. Names under \Device\NamedPipe and \Device\Mailslot are virtual (they exist only in the object table). Paths on
+// the C: drive map to files under the firmware folder (see hostfs.h); they are read-only, and creating or overwriting
+// one is denied. Any other device name is logged and answered with not found.
+static int is_virtual_device_path(const char *path)
+{
+    static const char pipe[] = "\\Device\\NamedPipe", slot[] = "\\Device\\Mailslot";
+
+    return !strncasecmp(path, pipe, sizeof pipe - 1) || !strncasecmp(path, slot, sizeof slot - 1);
+}
+
+// IO_STATUS_BLOCK: Status, Information
+static void put_iosb(uint32_t iosb, uint32_t status, uint32_t info)
+{
+    if (iosb && in_guest(iosb, 8)) { wr32(iosb, status); wr32(iosb + 4, info); }
+}
+
+static void wr64(uint32_t a, uint64_t v);
+
+static uint64_t filetime_of(time_t t) { return ((uint64_t)t + 11644473600ull) * 10000000ull; }
+
+// Open (or, for the virtual devices, create) the file `path`. `disposition` is FILE_OPEN 1, FILE_CREATE 2, FILE_OPEN_IF 3, ...
+static uint32_t file_open(const char *path, uint32_t disposition, uint32_t options, uint32_t access, uint32_t ph, uint32_t iosb)
+{
+    char host[1024];
+    int is_dir = 0, r = hostfs_resolve(K.dir, path, host, sizeof host, &is_dir), o;
+    uint32_t st;
+
+    if (r == -2) { // not a drive path: only the virtual devices exist
+        size_t n = strlen(path);
+        char trimmed[384];
+
+        snprintf(trimmed, sizeof trimmed, "%s", path);
+        if (n > 1 && trimmed[n - 1] == '\\') trimmed[n - 1] = 0;
+        if (!is_virtual_device_path(trimmed)) {
+            fprintf(stderr, "nt-boot: file \"%s\" access=%#x disposition=%u options=%#x (not found)\n", path, access, disposition, options);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        o = ob_find(trimmed);
+        if (o >= 0 && disposition == 2) return 0xC0000035u;                       // STATUS_OBJECT_NAME_COLLISION
+        if (o < 0 && (disposition == 1 || disposition == 4)) {
+            if (strcasecmp(trimmed, "\\Device\\NamedPipe") && strcasecmp(trimmed, "\\Device\\Mailslot")) return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        if (o < 0) { fprintf(stderr, "nt-boot: file \"%s\" (virtual)\n", trimmed); o = ob_add(OB_FILE, trimmed, NULL); }
+        if (o < 0 || (st = put_handle(ph, o))) return o < 0 ? 0xC000009Au : st;
+        objs[o].fd = -1;
+        put_iosb(iosb, STATUS_SUCCESS, 1);
+        return STATUS_SUCCESS;
+    }
+    if (r == -1) {
+        fprintf(stderr, "nt-boot: file \"%s\" access=%#x disposition=%u options=%#x (%s)\n", path, access, disposition, options,
+                disposition == 1 || disposition == 4 ? "not found" : "creating files is not supported");
+        return disposition == 1 || disposition == 4 ? STATUS_OBJECT_NAME_NOT_FOUND : 0xC0000022u; // STATUS_ACCESS_DENIED
+    }
+    if (disposition == 2) return 0xC0000035u;
+    if (disposition == 0 || disposition == 4 || disposition == 5) return 0xC0000022u; // would overwrite a firmware file
+    if ((options & 1) && !is_dir) return 0xC0000103u;      // FILE_DIRECTORY_FILE: STATUS_NOT_A_DIRECTORY
+    if ((options & 0x40) && is_dir) return 0xC00000BAu;    // FILE_NON_DIRECTORY_FILE: STATUS_FILE_IS_A_DIRECTORY
+    o = ob_add(OB_FILE, "", path);
+    if (o < 0 || (st = put_handle(ph, o))) return o < 0 ? 0xC000009Au : st;
+    objs[o].is_dir = is_dir;
+    objs[o].fd = open(host, O_RDONLY);
+    snprintf(objs[o].host, sizeof objs[o].host, "%s", host);
+    put_iosb(iosb, STATUS_SUCCESS, 1);
+    return STATUS_SUCCESS;
+}
+
+// NtCreateFile(handle *, access, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, allocation size *, attributes, share, disposition, options, ...)
+static uint32_t sys_create_file(kernel *k)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(2), path, sizeof path);
+
+    (void)k;
+    return st ? st : file_open(path, arg(7), arg(8), arg(1), arg(0), arg(3));
+}
+
+// NtOpenFile(handle *, access, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, share, options)
+static uint32_t sys_open_file(kernel *k)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(2), path, sizeof path);
+
+    (void)k;
+    return st ? st : file_open(path, 1, arg(5), arg(1), arg(0), arg(3));
+}
+
+// FILE_BASIC_INFORMATION (40 bytes) or FILE_NETWORK_OPEN_INFORMATION (56 bytes) of a host file.
+static void put_file_times(uint32_t buf, const struct stat *st, int network_open)
+{
+    uint64_t ct = filetime_of(st->st_ctime), at = filetime_of(st->st_atime), wt = filetime_of(st->st_mtime);
+    uint32_t attr = S_ISDIR(st->st_mode) ? 0x10 : 0x80;
+
+    wr64(buf, ct); wr64(buf + 8, at); wr64(buf + 16, wt); wr64(buf + 24, wt);
+    if (network_open) {
+        wr64(buf + 32, ((uint64_t)st->st_size + 4095) & ~4095ull);
+        wr64(buf + 40, (uint64_t)st->st_size);
+        wr32(buf + 48, attr);
+        wr32(buf + 52, 0);
+    } else {
+        wr32(buf + 32, attr);
+        wr32(buf + 36, 0);
+    }
+}
+
+static uint32_t query_attributes(int network_open)
+{
+    char path[384], host[1024];
+    uint32_t st = oa_path(arg(0), path, sizeof path), buf = arg(1), need = network_open ? 56 : 40;
+    int is_dir, r;
+    struct stat sb;
+
+    if (st) return st;
+    if (!in_guest(buf, need)) return STATUS_ACCESS_VIOLATION;
+    r = hostfs_resolve(K.dir, path, host, sizeof host, &is_dir);
+    if (r == 0 && stat(host, &sb) == 0) { put_file_times(buf, &sb, network_open); return STATUS_SUCCESS; }
+    if (K.trace) fprintf(stderr, "nt-boot: query attributes \"%s\" (not found)\n", path);
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
+
+static uint32_t sys_query_attributes_file(kernel *k) { (void)k; return query_attributes(0); }
+static uint32_t sys_query_full_attributes_file(kernel *k) { (void)k; return query_attributes(1); }
+
+static object *file_from_handle(uint32_t h)
+{
+    object *o = ob_from_handle(h);
+
+    return o && o->type == OB_FILE ? o : NULL;
+}
+
+// NtQueryInformationFile(handle, IO_STATUS_BLOCK *, buffer, length, class)
+static uint32_t sys_query_information_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+    uint32_t buf = arg(2), len = arg(3), cls = arg(4), need;
+    struct stat sb;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->fd < 0 || fstat(o->fd, &sb) != 0) { memset(&sb, 0, sizeof sb); sb.st_mode = S_IFDIR; }
+    switch (cls) {
+    case 4: // FileBasicInformation
+        need = 40;
+        if (len < need || !in_guest(buf, need)) return 0xC0000004u;
+        put_file_times(buf, &sb, 0);
+        break;
+    case 5: // FileStandardInformation: AllocationSize, EndOfFile, NumberOfLinks, DeletePending, Directory
+        need = 24;
+        if (len < need || !in_guest(buf, need)) return 0xC0000004u;
+        wr64(buf, ((uint64_t)sb.st_size + 4095) & ~4095ull);
+        wr64(buf + 8, (uint64_t)sb.st_size);
+        wr32(buf + 16, 1);
+        wr32(buf + 20, S_ISDIR(sb.st_mode) ? 0x100 : 0);
+        break;
+    case 14: // FilePositionInformation
+        need = 8;
+        if (len < need || !in_guest(buf, need)) return 0xC0000004u;
+        wr64(buf, o->pos);
+        break;
+    default:
+        fprintf(stderr, "nt-boot: NtQueryInformationFile class %u not handled\n", cls);
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    put_iosb(arg(1), STATUS_SUCCESS, need);
+    return STATUS_SUCCESS;
+}
+
+// NtSetInformationFile(handle, IO_STATUS_BLOCK *, buffer, length, class): only the file position is kept.
+static uint32_t sys_set_information_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (arg(4) == 14 && arg(3) >= 8 && in_guest(arg(2), 8)) o->pos = (uint64_t)rd32(arg(2)) | (uint64_t)rd32(arg(2) + 4) << 32;
+    else if (arg(4) != 14) fprintf(stderr, "nt-boot: NtSetInformationFile class %u ignored\n", arg(4));
+    put_iosb(arg(1), STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
+// NtQueryVolumeInformationFile(handle, IO_STATUS_BLOCK *, buffer, length, class): every drive path is one NTFS disk volume.
+static uint32_t sys_query_volume_information_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+    uint32_t buf = arg(2), len = arg(3), cls = arg(4), need;
+    int pipe = o && o->fd < 0 && !strncasecmp(o->name, "\\Device\\NamedPipe", 17);
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    switch (cls) {
+    case 1: // FileFsVolumeInformation: creation time, serial number, label length, supports objects, label
+        need = 18 + 2 * 3;
+        if (len < need || !in_guest(buf, need)) return 0xC0000004u;
+        memset(K.cpu.mem + buf, 0, need);
+        wr32(buf + 8, 0x4e57a9c3); wr32(buf + 12, 6); K.cpu.mem[buf + 16] = 1;
+        put_wide(K.cpu.mem + buf + 18, "MainOS");
+        break;
+    case 3: // FileFsSizeInformation
+        need = 24;
+        if (len < need || !in_guest(buf, need)) return 0xC0000004u;
+        wr64(buf, 0x400000); wr64(buf + 8, 0x200000); wr32(buf + 16, 8); wr32(buf + 20, 512);
+        break;
+    case 4: // FileFsDeviceInformation: DeviceType (FILE_DEVICE_DISK 7, FILE_DEVICE_NAMED_PIPE 0x11), Characteristics
+        need = 8;
+        if (len < need || !in_guest(buf, need)) return 0xC0000004u;
+        wr32(buf, pipe ? 0x11 : 7); wr32(buf + 4, pipe ? 0 : 0x20);
+        break;
+    case 5: // FileFsAttributeInformation: attributes, maximum component length, name length, name
+        need = 12 + 8;
+        if (len < need || !in_guest(buf, need)) return 0xC0000004u;
+        wr32(buf, 0x00cf0007); wr32(buf + 4, 255); wr32(buf + 8, 8);
+        put_wide(K.cpu.mem + buf + 12, "NTFS");
+        break;
+    default:
+        fprintf(stderr, "nt-boot: NtQueryVolumeInformationFile class %u not handled\n", cls);
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    put_iosb(arg(1), STATUS_SUCCESS, need);
+    return STATUS_SUCCESS;
+}
+
+// NtReadFile(handle, event, apc routine, apc context, IO_STATUS_BLOCK *, buffer, length, byte offset *, key *)
+static uint32_t sys_read_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+    uint32_t buf = arg(5), len = arg(6), off = arg(7);
+    uint64_t at;
+    ssize_t n;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->fd < 0 || o->is_dir) return 0xC00000BAu;
+    if (!in_guest(buf, len)) return STATUS_ACCESS_VIOLATION;
+    at = off && in_guest(off, 8) ? (uint64_t)rd32(off) | (uint64_t)rd32(off + 4) << 32 : o->pos;
+    n = pread(o->fd, K.cpu.mem + buf, len, (off_t)at);
+    if (n < 0) return 0xC0000185u; // STATUS_IO_DEVICE_ERROR
+    if (n == 0 && len) { put_iosb(arg(4), 0xC0000011u, 0); return 0xC0000011u; } // STATUS_END_OF_FILE
+    o->pos = at + (uint64_t)n;
+    put_iosb(arg(4), STATUS_SUCCESS, (uint32_t)n);
+    return STATUS_SUCCESS;
+}
+
+// ---- sections -----------------------------------------------------------------------------------
+// A section is anonymous memory or a data view of a file. Mapping one allocates guest memory and copies the contents in,
+// so two views of the same section do not alias. Image sections (SEC_IMAGE) are not mapped yet.
+
+static uint32_t guest_alloc(uint32_t size)
+{
+    uint32_t base = (K.heap_next + 0xffff) & ~0xffffu;
+
+    size = (size + 0xfff) & ~0xfffu;
+    if (base + size > HEAP_END || base + size < base) return 0;
+    K.heap_next = base + size;
+    return base;
+}
+
+// NtCreateSection(handle *, access, OBJECT_ATTRIBUTES *, maximum size *, protection, attributes, file handle)
+static uint32_t sys_create_section(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_SECTION, "NtCreateSection"), h = in_guest(arg(0), 4) ? rd32(arg(0)) : 0, fh = arg(6);
+    object *o = h ? ob_from_handle(h) : NULL, *f = fh ? file_from_handle(fh) : NULL;
+
+    (void)k;
+    if (!o || (st != STATUS_SUCCESS && st != 0x40000000u)) return st;
+    if (st == 0x40000000u) return st;                       // an existing section: keep its size
+    o->image = (arg(5) & 0x1000000u) != 0;                 // SEC_IMAGE
+    o->size = arg(3) && in_guest(arg(3), 8) ? (uint64_t)rd32(arg(3)) | (uint64_t)rd32(arg(3) + 4) << 32 : 0;
+    if (f) {
+        struct stat sb;
+
+        if (!o->size && f->fd >= 0 && fstat(f->fd, &sb) == 0) o->size = (uint64_t)sb.st_size;
+        snprintf(o->host, sizeof o->host, "%s", f->host);
+    }
+    if (o->image) fprintf(stderr, "nt-boot: NtCreateSection image of \"%s\" (file handle %#x)\n", f ? f->target : "(no file)", fh);
+    return STATUS_SUCCESS;
+}
+
+// NtQueryDirectoryObject(directory, buffer, length, return single entry, restart scan, context *, return length *):
+// OBJECT_DIRECTORY_INFORMATION entries (Name, TypeName), a zero entry at the end, then the strings.
+static const char *ob_type_name(int type)
+{
+    switch (type) {
+    case OB_DIR: return "Directory";
+    case OB_EVENT: return "Event";
+    case OB_LINK: return "SymbolicLink";
+    case OB_PORT: return "ALPC Port";
+    case OB_FILE: return "File";
+    case OB_SECTION: return "Section";
+    case OB_MUTANT: return "Mutant";
+    case OB_SEMAPHORE: return "Semaphore";
+    case OB_THREAD: return "Thread";
+    case OB_IOPORT: return "IoCompletion";
+    case OB_FACTORY: return "TpWorkerFactory";
+    default: return "Object";
+    }
+}
+
+static int dir_child(const object *dir, uint32_t index, const object **out)
+{
+    size_t pl = strlen(dir->name);
+    int root = !strcmp(dir->name, "\\");
+
+    for (int i = 0; i < nobjs; i++) {
+        const object *c = &objs[i];
+
+        if (c->type == OB_KEY || !c->name[0] || c == dir || strncasecmp(c->name, dir->name, pl) != 0) continue;
+        if (!root && c->name[pl] != '\\') continue;
+        if (strchr(c->name + pl + (root ? 0 : 1), '\\') || !c->name[pl + (root ? 0 : 1)]) continue;
+        if (index-- == 0) { *out = c; return 1; }
+    }
+    return 0;
+}
+
+static uint32_t sys_query_directory_object(kernel *k)
+{
+    object *d = ob_from_handle(arg(0));
+    uint32_t buf = arg(1), len = arg(2), single = arg(3), restart = arg(4), pctx = arg(5), pret = arg(6), ctx, count = 0, strings, off;
+    const object *c;
+    struct { const object *o; } list[64];
+
+    (void)k;
+    if (!d || d->type != OB_DIR) return STATUS_INVALID_HANDLE;
+    if (!in_guest(pctx, 4) || !in_guest(buf, len)) return STATUS_ACCESS_VIOLATION;
+    ctx = restart ? 0 : rd32(pctx);
+    while (count < 64 && dir_child(d, ctx + count, &c)) { list[count++].o = c; if (single) break; }
+    if (!count) return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
+    // As many entries as fit: 16 bytes each, a terminator, then the strings (name and type, NUL terminated).
+    for (uint32_t n = count; n > 0; n--) {
+        uint32_t need = 16 * (n + 1);
+
+        for (uint32_t i = 0; i < n; i++) {
+            const char *nm = strrchr(list[i].o->name, '\\');
+
+            need += (uint32_t)(strlen(nm ? nm + 1 : list[i].o->name) + strlen(ob_type_name(list[i].o->type)) + 2) * 2;
+        }
+        if (need > len) continue;
+        memset(K.cpu.mem + buf, 0, 16 * (n + 1));
+        strings = buf + 16 * (n + 1);
+        off = buf;
+        for (uint32_t i = 0; i < n; i++, off += 16) {
+            const char *nm = strrchr(list[i].o->name, '\\'), *ty = ob_type_name(list[i].o->type);
+            uint32_t nl, tl;
+
+            nm = nm ? nm + 1 : list[i].o->name;
+            nl = (uint32_t)strlen(nm) * 2; tl = (uint32_t)strlen(ty) * 2;
+            wr16(off, (uint16_t)nl); wr16(off + 2, (uint16_t)(nl + 2)); wr32(off + 4, strings);
+            put_wide(K.cpu.mem + strings, nm); strings += nl + 2;
+            wr16(off + 8, (uint16_t)tl); wr16(off + 10, (uint16_t)(tl + 2)); wr32(off + 12, strings);
+            put_wide(K.cpu.mem + strings, ty); strings += tl + 2;
+        }
+        wr32(pctx, ctx + n);
+        if (pret && in_guest(pret, 4)) wr32(pret, strings - buf);
+        return n < count || (!single && dir_child(d, ctx + n, &c)) ? 0x105u : STATUS_SUCCESS; // STATUS_MORE_ENTRIES
+    }
+    return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+}
+
+// NtDuplicateObject(source process, source handle, target process, target handle *, access, attributes, options): this process only.
+static uint32_t sys_duplicate_object(kernel *k)
+{
+    int slot = handle_slot(arg(1)), o;
+
+    (void)k;
+    if (slot < 0) return STATUS_INVALID_HANDLE;
+    o = handle_obj[slot] - 1;
+    if (arg(3)) {
+        uint32_t st = put_handle(arg(3), o);
+
+        if (st) return st;
+    }
+    if (arg(6) & 1) handle_obj[slot] = 0; // DUPLICATE_CLOSE_SOURCE
+    return STATUS_SUCCESS;
+}
+
+static uint32_t sys_open_section(kernel *k) { (void)k; return ob_open(2, OB_SECTION, "NtOpenSection"); }
+
+// A view of an image section: the file mapped like a loaded image at a fresh address. Imports are not resolved (a view is
+// read, for example to verify a checksum, not run); the view is remembered so NtQueryVirtualMemory can describe it.
+static int resolve_unbound(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr)
+{
+    (void)ctx; (void)dll; (void)name; (void)ordinal;
+    *addr = 0;
+    return 0;
+}
+
+static module views[16];
+static int nviews;
+
+static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
+{
+    struct pe_info info;
+    size_t len;
+    uint8_t *file = slurp(o->host, &len);
+    uint32_t base;
+    int rc;
+
+    if (!file) return 0xC0000128u;                          // STATUS_FILE_INVALID
+    if (pe_probe(file, len, &info) != PE_OK) { free(file); return 0xC000007Bu; } // STATUS_INVALID_IMAGE_FORMAT
+    if (!(base = guest_alloc(info.size_of_image))) { free(file); return 0xC0000017u; }
+    rc = pe_map(file, len, K.cpu.mem + base, info.size_of_image, base, resolve_unbound, NULL);
+    free(file);
+    if (rc != PE_OK) { fprintf(stderr, "nt-boot: image view of \"%s\": pe_map status %d\n", o->host, rc); return 0xC000007Bu; }
+    if (nviews < 16) {
+        snprintf(views[nviews].name, sizeof views[nviews].name, "%s", o->host);
+        views[nviews].base = base; views[nviews].size = info.size_of_image; views[nviews].entry = 0;
+        nviews++;
+    }
+    wr32(pbase, base);
+    wr32(pview, (info.size_of_image + 0xfff) & ~0xfffu);
+    return STATUS_SUCCESS;
+}
+
+// NtMapViewOfSection(section, process, base *, zero bits, commit size, section offset *, view size *, inherit, allocation type, protection)
+static uint32_t sys_map_view_of_section(kernel *k)
+{
+    object *o = ob_from_handle(arg(0)) && ob_from_handle(arg(0))->type == OB_SECTION ? ob_from_handle(arg(0)) : NULL;
+    uint32_t pbase = arg(2), pview = arg(6), size, base;
+    uint64_t off = arg(5) && in_guest(arg(5), 8) ? (uint64_t)rd32(arg(5)) | (uint64_t)rd32(arg(5) + 4) << 32 : 0;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (!in_guest(pbase, 4) || !in_guest(pview, 4)) return STATUS_ACCESS_VIOLATION;
+    if (o->image) return map_image_view(o, pbase, pview);
+    size = rd32(pview) ? rd32(pview) : (uint32_t)(o->size > off ? o->size - off : 0);
+    if (!size) return 0xC000000Du;                          // STATUS_INVALID_PARAMETER
+    if (!(base = guest_alloc(size))) return 0xC0000017u;   // STATUS_NO_MEMORY
+    if (o->host[0]) {
+        int fd = open(o->host, O_RDONLY);
+
+        if (fd >= 0) { ssize_t n = pread(fd, K.cpu.mem + base, size, (off_t)off); (void)n; close(fd); }
+    }
+    wr32(pbase, base);
+    wr32(pview, (size + 0xfff) & ~0xfffu);
+    return STATUS_SUCCESS;
+}
+
 
 // NtQuerySystemInformationEx(class, input *, input length, buffer, length, return length *)
 static uint32_t sys_query_system_information_ex(kernel *k)
@@ -461,13 +1507,13 @@ static uint32_t sys_query_system_information_ex(kernel *k)
     return STATUS_INVALID_INFO_CLASS;
 }
 
+static uint32_t sys_status_object_name_not_found(kernel *k) { (void)k; return STATUS_OBJECT_NAME_NOT_FOUND; }
+static uint32_t sys_status_not_supported(kernel *k) { (void)k; return 0xC00000BBu; }
 static uint32_t sys_status_not_found(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
 static uint32_t sys_status_no_token(kernel *k) { (void)k; return 0xC000007Cu; }
 static uint32_t sys_status_access_denied(kernel *k) { (void)k; return 0xC0000022u; }
 
-static uint32_t sys_close(kernel *k) { (void)k; return STATUS_SUCCESS; }
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
-static uint32_t sys_not_found(kernel *k) { (void)k; return STATUS_OBJECT_NAME_NOT_FOUND; }
 
 static uint32_t sys_terminate_process(kernel *k)
 {
@@ -596,6 +1642,12 @@ static uint32_t sys_query_system_information(kernel *k)
             wr32(buf + 8, 1);            // ActiveProcessorsAffinityMask of node 0
         }
         break;
+    case 0x85: // SystemPlatformBinaryInformation: no ACPI WPBT table
+        return 0xC0000225u; // STATUS_NOT_FOUND
+    case 0x9d: // SystemManufacturingInformation: Options, ProfileName (UNICODE_STRING): not in manufacturing mode
+        need = 12;
+        if (len >= need && in_guest(buf, need)) memset(K.cpu.mem + buf, 0, need);
+        break;
     case 0x32: // SystemRangeStart
         need = 4;
         if (len >= need && in_guest(buf, need)) wr32(buf, 0x80000000u);
@@ -618,6 +1670,8 @@ static uint32_t sys_query_virtual_memory(kernel *k)
     if (!in_guest(addr, 1)) return 0xC000000Du; // STATUS_INVALID_PARAMETER
     for (int i = 0; i < K.nmods; i++)
         if (addr >= K.mods[i].base && addr < K.mods[i].base + K.mods[i].size) m = &K.mods[i];
+    for (int i = 0; i < nviews; i++)
+        if (addr >= views[i].base && addr < views[i].base + views[i].size) m = &views[i];
     if (cls == 6) { // MemoryImageInformation: ImageBase, SizeOfImage, ImageFlags
         if (len < 12 || !in_guest(buf, 12)) return 0xC0000004u;
         if (!m) return 0xC0000141u; // STATUS_INVALID_ADDRESS
@@ -668,6 +1722,696 @@ static uint32_t sys_hard_error(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// ---- threads, waits and completion ports --------------------------------------------------------
+// A cooperative scheduler on one host thread: every guest thread has its own thumb_cpu, and the running one keeps
+// going until it blocks (wait, sleep, empty completion port), dies or yields. Then the next ready thread is loaded
+// into K.cpu. A blocked thread is woken by whoever satisfies its wait; that writes the wait result into the thread's
+// saved r0. There is no preemption: a thread that spins on a flag another thread must set never gives way.
+// Time is virtual when every thread sleeps: the clock jumps to the first deadline instead of waiting.
+
+#define SVC_BLOCKED 0xfffffffdu     // result marker: the calling thread blocked, its r0 is written by whoever wakes it
+#define STATUS_ALERTED 0x101u
+#define STATUS_TIMEOUT 0x102u
+#define MAX_THREADS 64
+#define MAX_WAIT 16
+#define MAX_FACTORIES 16
+#define MAX_WORKERS 8
+
+enum { TS_FREE, TS_READY, TS_RUNNING, TS_BLOCKED, TS_SUSPENDED, TS_DEAD };
+enum { WK_NONE, WK_ALERT, WK_OBJECTS, WK_PORT, WK_FACTORY, WK_SLEEP };
+
+typedef struct {
+    int state, wait;            // TS_*, WK_*
+    uint32_t tid, teb;
+    thumb_cpu cpu;              // registers while the thread is not running
+    int alerted;                // NtAlertThreadByThreadId arrived before the wait
+    uint64_t deadline;          // virtual ns, NT_FOREVER = none
+    int nwait, wait_obj[MAX_WAIT], wait_all;
+    int port;                   // WK_PORT, WK_FACTORY: the completion port object
+    uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*
+    int obj;                    // the thread's own object
+    int fac, fresh;             // worker thread of this factory; has not asked for work yet
+    uint32_t exit_status;
+} thread;
+
+typedef struct { int obj, port; uint32_t start, param, max; unsigned credits; } factory;   // credits: releases no worker has taken yet
+
+static thread thr[MAX_THREADS];
+static factory facs[MAX_FACTORIES];
+static int nfacs, cur;
+static uint64_t skew_ns;
+static uint32_t next_tid = 0x108;
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + skew_ns;
+}
+
+// The deadline of a PLARGE_INTEGER timeout argument (NULL = forever).
+static uint64_t deadline_from(uint32_t ptr)
+{
+    struct timespec ts;
+    int64_t v;
+
+    if (!ptr || !in_guest(ptr, 8)) return NT_FOREVER;
+    v = (int64_t)((uint64_t)rd32(ptr) | (uint64_t)rd32(ptr + 4) << 32);
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return nt_deadline_ns(1, v, now_ns(), nt_from_unix_ns((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + skew_ns));
+}
+
+static int thread_of_tid(uint32_t tid)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state != TS_FREE && thr[i].tid == tid) return i;
+    return -1;
+}
+
+// A thread handle; 0 and the pseudo handle -2 mean the calling thread.
+static int thread_of_handle(uint32_t h)
+{
+    object *o;
+
+    if (h == 0 || h == 0xfffffffeu) return cur;
+    o = ob_from_handle(h);
+    return o && o->type == OB_THREAD ? (int)o->aux : -1;
+}
+
+static int live_threads(void)
+{
+    int n = 0;
+
+    for (int i = 0; i < MAX_THREADS; i++) n += thr[i].state != TS_FREE && thr[i].state != TS_DEAD;
+    return n;
+}
+
+static void wake(int i, uint32_t status)
+{
+    thr[i].state = TS_READY;
+    thr[i].wait = WK_NONE;
+    thr[i].deadline = NT_FOREVER;
+    thr[i].cpu.r[0] = status;
+}
+
+static void threads_init(void)
+{
+    thr[0].state = TS_RUNNING;
+    thr[0].tid = 0x104;
+    thr[0].teb = TEB;
+    thr[0].deadline = NT_FOREVER;
+    thr[0].fac = -1;
+    thr[0].obj = ob_add(OB_THREAD, "", NULL);
+    objs[thr[0].obj].aux = 0;
+}
+
+// -- waitable objects --
+
+static int obj_waitable(const object *o)
+{
+    return o->type == OB_EVENT || o->type == OB_THREAD || o->type == OB_MUTANT || o->type == OB_SEMAPHORE;
+}
+
+static int obj_ready(const object *o, int t)
+{
+    switch (o->type) {
+    case OB_EVENT: case OB_THREAD: return o->signaled;
+    case OB_MUTANT: return o->aux == 0 || o->aux == (uint32_t)t + 1;   // aux: owner thread + 1
+    case OB_SEMAPHORE: return o->aux > 0;                               // aux: count, size: maximum
+    default: return 0;
+    }
+}
+
+static void obj_take(object *o, int t)
+{
+    if (o->type == OB_EVENT && o->auto_reset) o->signaled = 0;
+    else if (o->type == OB_MUTANT) { o->aux = (uint32_t)t + 1; o->pos++; }
+    else if (o->type == OB_SEMAPHORE) o->aux--;
+}
+
+// Satisfy the wait of thread t on objects ob[0..n) if possible: takes them and returns the wait result, else -1.
+static int try_wait(int t, const int *ob, int n, int all)
+{
+    if (all) {
+        for (int i = 0; i < n; i++) if (!obj_ready(&objs[ob[i]], t)) return -1;
+        for (int i = 0; i < n; i++) obj_take(&objs[ob[i]], t);
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+        if (obj_ready(&objs[ob[i]], t)) { obj_take(&objs[ob[i]], t); return i; }
+    return -1;
+}
+
+// Something was signaled: let the blocked waiters have it.
+static void wake_check(void)
+{
+    for (int t = 0; t < MAX_THREADS; t++) {
+        int r;
+
+        if (thr[t].state != TS_BLOCKED || thr[t].wait != WK_OBJECTS) continue;
+        if ((r = try_wait(t, thr[t].wait_obj, thr[t].nwait, thr[t].wait_all)) >= 0) wake(t, (uint32_t)r);
+    }
+}
+
+static uint32_t do_wait(const int *ob, int n, int all, uint32_t timeout_ptr)
+{
+    thread *t = &thr[cur];
+    int r;
+
+    if (n < 1 || n > MAX_WAIT) return 0xC000000Du;                       // STATUS_INVALID_PARAMETER
+    for (int i = 0; i < n; i++) if (!obj_waitable(&objs[ob[i]])) return 0xC0000024u;
+    if ((r = try_wait(cur, ob, n, all)) >= 0) return (uint32_t)r;
+    t->deadline = deadline_from(timeout_ptr);
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; return STATUS_TIMEOUT; }
+    t->state = TS_BLOCKED;
+    t->wait = WK_OBJECTS;
+    t->nwait = n;
+    t->wait_all = all;
+    memcpy(t->wait_obj, ob, (size_t)n * sizeof *ob);
+    return SVC_BLOCKED;
+}
+
+// NtWaitForSingleObject(handle, alertable, timeout *)
+static uint32_t sys_wait_for_single_object(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    int ix;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    ix = (int)(o - objs);
+    return do_wait(&ix, 1, 0, arg(2));
+}
+
+// NtWaitForMultipleObjects(count, handles *, wait type (0 all, 1 any), alertable, timeout *)
+static uint32_t sys_wait_for_multiple_objects(kernel *k)
+{
+    int ix[MAX_WAIT];
+    uint32_t n = arg(0), hp = arg(1);
+
+    (void)k;
+    if (n < 1 || n > MAX_WAIT) return 0xC000000Du;
+    if (!in_guest(hp, 4 * n)) return STATUS_ACCESS_VIOLATION;
+    for (uint32_t i = 0; i < n; i++) {
+        object *o = ob_from_handle(rd32(hp + 4 * i));
+
+        if (!o) return STATUS_INVALID_HANDLE;
+        ix[i] = (int)(o - objs);
+    }
+    return do_wait(ix, (int)n, arg(2) == 0, arg(4));
+}
+
+// NtDelayExecution(alertable, timeout *)
+static uint32_t sys_delay_execution(kernel *k)
+{
+    thread *t = &thr[cur];
+
+    (void)k;
+    t->deadline = deadline_from(arg(1));
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; t->state = TS_READY; return STATUS_SUCCESS; }   // a zero sleep yields
+    t->state = TS_BLOCKED;
+    t->wait = WK_SLEEP;
+    return SVC_BLOCKED;
+}
+
+static uint32_t sys_yield_execution(kernel *k)
+{
+    (void)k;
+    thr[cur].state = TS_READY;
+    return STATUS_SUCCESS;
+}
+
+// NtWaitForAlertByThreadId(address, timeout *) and NtAlertThreadByThreadId(thread id): the base of ntdll's condition
+// variables, SRW locks and WaitOnAddress. An alert that comes first is remembered.
+static uint32_t sys_wait_for_alert_by_thread_id(kernel *k)
+{
+    thread *t = &thr[cur];
+
+    (void)k;
+    if (t->alerted) { t->alerted = 0; return STATUS_ALERTED; }
+    t->deadline = deadline_from(arg(1));
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; return STATUS_TIMEOUT; }
+    t->state = TS_BLOCKED;
+    t->wait = WK_ALERT;
+    return SVC_BLOCKED;
+}
+
+static uint32_t sys_alert_thread_by_thread_id(kernel *k)
+{
+    int i = thread_of_tid(arg(0));
+
+    (void)k;
+    if (i < 0 || thr[i].state == TS_DEAD) return 0xC000000Bu;            // STATUS_INVALID_CID
+    if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_ALERT) wake(i, STATUS_ALERTED);
+    else thr[i].alerted = 1;
+    return STATUS_SUCCESS;
+}
+
+// -- events, mutants, semaphores --
+
+// The object a create call just made (its handle is in *arg(0)), when `st` says it did.
+static object *created_object(uint32_t st)
+{
+    uint32_t h = in_guest(arg(0), 4) ? rd32(arg(0)) : 0;
+
+    return (st == STATUS_SUCCESS || st == 0x40000000u) && h ? ob_from_handle(h) : NULL;
+}
+
+// NtCreateMutant(handle *, access, OBJECT_ATTRIBUTES *, initial owner)
+static uint32_t sys_create_mutant(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_MUTANT, "NtCreateMutant");
+    object *o = created_object(st);
+
+    (void)k;
+    if (o && st == STATUS_SUCCESS && arg(3)) { o->aux = (uint32_t)cur + 1; o->pos = 1; }
+    return st;
+}
+
+// NtReleaseMutant(handle, previous count *)
+static uint32_t sys_release_mutant(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_MUTANT) return STATUS_INVALID_HANDLE;
+    if (o->aux != (uint32_t)cur + 1) return 0xC0000046u;                 // STATUS_MUTANT_NOT_OWNED
+    if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), (uint32_t)o->pos);
+    if (--o->pos == 0) { o->aux = 0; wake_check(); }
+    return STATUS_SUCCESS;
+}
+
+// NtCreateSemaphore(handle *, access, OBJECT_ATTRIBUTES *, initial count, maximum count)
+static uint32_t sys_create_semaphore(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_SEMAPHORE, "NtCreateSemaphore");
+    object *o = created_object(st);
+
+    (void)k;
+    if (o && st == STATUS_SUCCESS) { o->aux = arg(3); o->size = arg(4); }
+    return st;
+}
+
+// NtReleaseSemaphore(handle, release count, previous count *)
+static uint32_t sys_release_semaphore(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_SEMAPHORE) return STATUS_INVALID_HANDLE;
+    if ((uint64_t)o->aux + arg(1) > o->size) return 0xC0000047u;         // STATUS_SEMAPHORE_LIMIT_EXCEEDED
+    if (arg(2) && in_guest(arg(2), 4)) wr32(arg(2), o->aux);
+    o->aux += arg(1);
+    wake_check();
+    return STATUS_SUCCESS;
+}
+
+static uint32_t sys_open_mutant(kernel *k) { (void)k; return ob_open(2, OB_MUTANT, "NtOpenMutant"); }
+static uint32_t sys_open_semaphore(kernel *k) { (void)k; return ob_open(2, OB_SEMAPHORE, "NtOpenSemaphore"); }
+
+// -- threads --
+
+// A new thread starts the way the kernel starts one: in LdrInitializeThunk with a CONTEXT whose pc is
+// RtlUserThreadStart(start, param); the loader does its per-thread work and then NtContinues into it.
+static int thread_create(uint32_t start, uint32_t param, uint32_t stack_size, int suspended, int fac)
+{
+    uint32_t stack, teb, ctx;
+    thread *t;
+    int i, obj;
+
+    for (i = 0; i < MAX_THREADS && thr[i].state != TS_FREE; i++) ;
+    if (i == MAX_THREADS) return -1;
+    if (stack_size < 0x10000 || stack_size > 0x400000) stack_size = 0x100000;
+    stack = guest_alloc(stack_size);
+    teb = guest_alloc(0x1000);
+    ctx = guest_alloc(0x1000);
+    if (!stack || !teb || !ctx) return -1;
+    if ((obj = ob_add(OB_THREAD, "", NULL)) < 0) return -1;
+    t = &thr[i];
+    memset(t, 0, sizeof *t);
+    t->tid = next_tid;
+    next_tid += 4;
+    t->teb = teb;
+    t->obj = obj;
+    t->fac = fac;
+    t->fresh = fac >= 0;
+    t->deadline = NT_FOREVER;
+    objs[obj].aux = (uint32_t)i;
+
+    wr32(teb + 0x04, stack + stack_size);                                // NtTib.StackBase
+    wr32(teb + 0x08, stack);                                             // NtTib.StackLimit
+    wr32(teb + 0x18, teb);                                               // NtTib.Self
+    wr32(teb + 0x20, 0x100);                                             // ClientId.UniqueProcess
+    wr32(teb + 0x24, t->tid);                                            // ClientId.UniqueThread
+    wr32(teb + 0x30, PEB);                                               // ProcessEnvironmentBlock
+    wr32(ctx + 0x04, start);                                             // r0
+    wr32(ctx + 0x08, param);                                             // r1
+    wr32(ctx + 0x38, stack + stack_size - 0x20);                         // sp
+    wr32(ctx + 0x40, K.rtl_start);                                       // pc
+    wr32(ctx + 0x44, 0x01000000);                                        // cpsr: Thumb
+
+    t->cpu.mem = K.cpu.mem;
+    t->cpu.mem_size = K.cpu.mem_size;
+    t->cpu.r[0] = ctx;
+    t->cpu.r[1] = K.ntdll_base;
+    t->cpu.r[13] = stack + stack_size - 0x40;
+    t->cpu.r[14] = RETURN_TRAP | 1;
+    t->cpu.r[15] = K.ldr_init & ~1u;
+    t->cpu.tpidrurw = teb;
+    t->cpu.tpidruro = teb;
+    t->state = suspended ? TS_SUSPENDED : TS_READY;
+    return i;
+}
+
+// NtCreateThreadEx(handle *, access, OBJECT_ATTRIBUTES *, process, start, argument, flags, zero bits, stack size,
+// maximum stack size, PS_ATTRIBUTE_LIST *). The attribute list may ask for the ClientId (3) and the TEB address (1).
+static uint32_t sys_create_thread_ex(kernel *k)
+{
+    uint32_t st, alist = arg(10), stack = arg(9) ? arg(9) : arg(8);
+    int i;
+
+    (void)k;
+    if (!in_guest(arg(0), 4)) return STATUS_ACCESS_VIOLATION;
+    if ((i = thread_create(arg(4), arg(5), stack, (arg(6) & 1) != 0, -1)) < 0) return 0xC000009Au;
+    if ((st = put_handle(arg(0), thr[i].obj))) return st;
+    if (alist && in_guest(alist, 4)) {
+        uint32_t total = rd32(alist);
+
+        for (uint32_t off = 4; off + 16 <= total && in_guest(alist + off, 16); off += 16) {
+            uint32_t attr = rd32(alist + off) & 0xffff, value = rd32(alist + off + 8), retlen = rd32(alist + off + 12);
+
+            if (attr == 3 && in_guest(value, 8)) { wr32(value, 0x100); wr32(value + 4, thr[i].tid); if (retlen && in_guest(retlen, 4)) wr32(retlen, 8); }
+            else if (attr == 1 && in_guest(value, 4)) { wr32(value, thr[i].teb); if (retlen && in_guest(retlen, 4)) wr32(retlen, 4); }
+        }
+    }
+    fprintf(stderr, "nt-boot: thread %#x created, start %#x(%#x)%s\n", thr[i].tid, arg(4), arg(5), (arg(6) & 1) ? " suspended" : "");
+    return STATUS_SUCCESS;
+}
+
+// NtResumeThread(handle, previous suspend count *)
+static uint32_t sys_resume_thread(kernel *k)
+{
+    int i = thread_of_handle(arg(0));
+
+    (void)k;
+    if (i < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), thr[i].state == TS_SUSPENDED);
+    if (thr[i].state == TS_SUSPENDED) thr[i].state = TS_READY;
+    return STATUS_SUCCESS;
+}
+
+static void thread_die(int i, uint32_t status)
+{
+    thr[i].state = TS_DEAD;
+    thr[i].wait = WK_NONE;
+    thr[i].exit_status = status;
+    objs[thr[i].obj].signaled = 1;
+    if (!live_threads()) {                // the last thread ends the process
+        K.full_status = status;
+        K.status = (int)(status & 0xff);
+        K.exited = 1;
+        return;
+    }
+    wake_check();
+}
+
+// NtTerminateThread(handle, status)
+static uint32_t sys_terminate_thread(kernel *k)
+{
+    int i = thread_of_handle(arg(0));
+
+    (void)k;
+    if (i < 0) return STATUS_INVALID_HANDLE;
+    thread_die(i, arg(1));
+    return i == cur ? SVC_BLOCKED : STATUS_SUCCESS;
+}
+
+// NtQueryInformationThread(handle, class, buffer, length, return length *): only ThreadBasicInformation so far.
+static uint32_t sys_query_information_thread(kernel *k)
+{
+    int i = thread_of_handle(arg(0));
+    uint32_t buf = arg(2);
+
+    (void)k;
+    if (i < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
+    if (arg(3) < 0x1c) return 0xC0000004u;                               // STATUS_INFO_LENGTH_MISMATCH
+    if (!in_guest(buf, 0x1c)) return STATUS_ACCESS_VIOLATION;
+    wr32(buf + 0x00, thr[i].state == TS_DEAD ? thr[i].exit_status : 0x103);   // ExitStatus, STILL_ACTIVE
+    wr32(buf + 0x04, thr[i].teb);                                        // TebBaseAddress
+    wr32(buf + 0x08, 0x100);                                             // ClientId.UniqueProcess
+    wr32(buf + 0x0c, thr[i].tid);                                        // ClientId.UniqueThread
+    wr32(buf + 0x10, 1);                                                 // AffinityMask
+    wr32(buf + 0x14, 8);                                                 // Priority
+    wr32(buf + 0x18, 8);                                                 // BasePriority
+    if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 0x1c);
+    return STATUS_SUCCESS;
+}
+
+// -- I/O completion ports and worker factories --
+// A completion port is a FIFO of packets. A worker factory is bound to a port and starts its worker threads at
+// StartRoutine(StartParameter) when packets wait and no worker is idle; workers take packets with
+// NtWaitForWorkViaWorkerFactory. Threads on a plain port take them with NtRemoveIoCompletion.
+
+static int fac_count(int fi, int state, int fresh_only)
+{
+    int n = 0;
+
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].fac == fi && thr[i].state != TS_FREE && thr[i].state != TS_DEAD && (state < 0 || thr[i].state == state) && (!fresh_only || thr[i].fresh)) n++;
+    return n;
+}
+
+static void factory_spawn(int fi)
+{
+    factory *f = &facs[fi];
+    unsigned cap = f->max && f->max < MAX_WORKERS ? f->max : MAX_WORKERS;
+
+    if ((unsigned)fac_count(fi, -1, 0) >= cap) return;
+    if (fac_count(fi, TS_BLOCKED, 0) || fac_count(fi, -1, 1)) return;   // an idle or not yet started worker will take it
+    if (thread_create(f->start, f->param, 0, 0, fi) >= 0)
+        fprintf(stderr, "nt-boot: worker factory %d starts worker thread %#x at %#x(%#x)\n", fi, next_tid - 4, f->start, f->param);
+}
+
+// What NtWaitForWorkViaWorkerFactory reports besides the packets: how many, and the deferred work (always none).
+static void worker_result(uint32_t returned, uint32_t deferred, uint32_t count)
+{
+    if (returned && in_guest(returned, 4)) wr32(returned, count);
+    if (deferred && in_guest(deferred, 16)) memset(K.cpu.mem + deferred, 0, 16);
+}
+
+static void fill_packet(const thread *t, const ioq_packet *pk)
+{
+    if (t->wait == WK_PORT) {
+        if (t->out[0] && in_guest(t->out[0], 4)) wr32(t->out[0], pk->key);
+        if (t->out[1] && in_guest(t->out[1], 4)) wr32(t->out[1], pk->apc);
+        if (t->out[2] && in_guest(t->out[2], 8)) { wr32(t->out[2], pk->status); wr32(t->out[2] + 4, pk->info); }
+    } else {                                   // worker: FILE_IO_COMPLETION_INFORMATION, packets returned, no deferred work
+        if (in_guest(t->out[0], 16)) { wr32(t->out[0], pk->key); wr32(t->out[0] + 4, pk->apc); wr32(t->out[0] + 8, pk->status); wr32(t->out[0] + 12, pk->info); }
+        worker_result(t->out[1], t->out[2], 1);
+    }
+}
+
+// Hand queued packets to the threads waiting on port object `po`; start a worker if some are left over.
+static void port_pump(int po)
+{
+    object *p = &objs[po];
+
+    while (p->q && ioq_count(p->q)) {
+        ioq_packet pk;
+        int i;
+
+        for (i = 0; i < MAX_THREADS; i++)
+            if (thr[i].state == TS_BLOCKED && thr[i].port == po && (thr[i].wait == WK_PORT || thr[i].wait == WK_FACTORY)) break;
+        if (i == MAX_THREADS) break;
+        ioq_pop(p->q, &pk);
+        fill_packet(&thr[i], &pk);
+        wake(i, STATUS_SUCCESS);
+    }
+    for (int fi = 0; fi < nfacs; fi++)
+        if (facs[fi].port == po && p->q && ioq_count(p->q)) factory_spawn(fi);
+}
+
+static object *port_from_handle(uint32_t h)
+{
+    object *o = ob_from_handle(h);
+
+    return o && o->type == OB_IOPORT && o->q ? o : NULL;
+}
+
+// NtCreateIoCompletion(handle *, access, OBJECT_ATTRIBUTES *, concurrent thread count)
+static uint32_t sys_create_io_completion(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_IOPORT, "NtCreateIoCompletion");
+    object *o = created_object(st);
+
+    (void)k;
+    if (o && !o->q) {
+        if (!(o->q = malloc(sizeof *o->q))) return 0xC000009Au;
+        ioq_init(o->q);
+    }
+    return st;
+}
+
+// NtSetIoCompletion(port, key context, apc context, io status, io status information)
+static uint32_t sys_set_io_completion(kernel *k)
+{
+    object *p = port_from_handle(arg(0));
+    ioq_packet pk = { arg(1), arg(2), arg(3), arg(4) };
+
+    (void)k;
+    if (!p) return STATUS_INVALID_HANDLE;
+    if (ioq_push(p->q, pk)) return 0xC000009Au;
+    port_pump((int)(p - objs));
+    return STATUS_SUCCESS;
+}
+
+// Take a packet now or block until one comes: the common part of NtRemoveIoCompletion and the worker wait.
+static uint32_t take_packet(object *p, int kind, uint32_t o0, uint32_t o1, uint32_t o2, uint32_t timeout_ptr)
+{
+    thread *t = &thr[cur];
+    ioq_packet pk;
+
+    t->wait = kind;
+    t->out[0] = o0; t->out[1] = o1; t->out[2] = o2;
+    if (ioq_pop(p->q, &pk) == 0) { fill_packet(t, &pk); t->wait = WK_NONE; return STATUS_SUCCESS; }
+    t->deadline = deadline_from(timeout_ptr);
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; t->wait = WK_NONE; return STATUS_TIMEOUT; }
+    t->state = TS_BLOCKED;
+    t->port = (int)(p - objs);
+    return SVC_BLOCKED;
+}
+
+// NtRemoveIoCompletion(port, key context *, apc context *, io status block *, timeout *)
+static uint32_t sys_remove_io_completion(kernel *k)
+{
+    object *p = port_from_handle(arg(0));
+
+    (void)k;
+    if (!p) return STATUS_INVALID_HANDLE;
+    return take_packet(p, WK_PORT, arg(1), arg(2), arg(3), arg(4));
+}
+
+// NtCreateWorkerFactory(handle *, access, OBJECT_ATTRIBUTES *, completion port, process, start routine,
+// start parameter, maximum thread count, stack reserve, stack commit)
+static uint32_t sys_create_worker_factory(kernel *k)
+{
+    object *port = port_from_handle(arg(3)), *o;
+    uint32_t st;
+
+    (void)k;
+    if (!port) return STATUS_INVALID_HANDLE;
+    if (nfacs == MAX_FACTORIES) return 0xC000009Au;
+    if ((st = ob_create(2, OB_FACTORY, "NtCreateWorkerFactory")) || !(o = created_object(st))) return st;
+    facs[nfacs] = (factory){ .obj = (int)(o - objs), .port = (int)(port - objs), .start = arg(5), .param = arg(6), .max = arg(7) };
+    o->fac = nfacs++;
+    return STATUS_SUCCESS;
+}
+
+static int factory_of_handle(uint32_t h)
+{
+    object *o = ob_from_handle(h);
+
+    return o && o->type == OB_FACTORY ? o->fac : -1;
+}
+
+// NtSetInformationWorkerFactory(handle, class, buffer, length): the thread maximum (5) is the only one that matters.
+static uint32_t sys_set_information_worker_factory(kernel *k)
+{
+    int fi = factory_of_handle(arg(0));
+
+    (void)k;
+    if (fi < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) == 5 && arg(3) >= 4 && in_guest(arg(2), 4)) facs[fi].max = rd32(arg(2));
+    return STATUS_SUCCESS;
+}
+
+// NtReleaseWorkerFactoryWorker(handle): "there is work in the pool's own queue". An idle worker wakes with an empty packet;
+// otherwise the release is kept as a credit that the next NtWaitForWorkViaWorkerFactory takes, and a worker is started.
+static uint32_t sys_release_worker_factory_worker(kernel *k)
+{
+    int fi = factory_of_handle(arg(0));
+
+    (void)k;
+    if (fi < 0) return STATUS_INVALID_HANDLE;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_FACTORY && thr[i].fac == fi) {
+            if (in_guest(thr[i].out[0], 16)) memset(K.cpu.mem + thr[i].out[0], 0, 16);
+            worker_result(thr[i].out[1], thr[i].out[2], 1);   // the release packet: all zero
+            wake(i, STATUS_SUCCESS);
+            return STATUS_SUCCESS;
+        }
+    facs[fi].credits++;
+    factory_spawn(fi);
+    return STATUS_SUCCESS;
+}
+
+// NtWaitForWorkViaWorkerFactory(handle, packets *, capacity, packets returned *, deferred work *): a worker asks for its next packet.
+static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
+{
+    int fi = factory_of_handle(arg(0));
+
+    (void)k;
+    if (fi < 0) return STATUS_INVALID_HANDLE;
+    thr[cur].fresh = 0;
+    if (!ioq_count(objs[facs[fi].port].q) && facs[fi].credits) {      // a release is waiting: an empty packet
+        facs[fi].credits--;
+        if (in_guest(arg(1), 16)) memset(K.cpu.mem + arg(1), 0, 16);
+        worker_result(arg(3), arg(4), 1);   // the release packet: all zero
+        return STATUS_SUCCESS;
+    }
+    return take_packet(&objs[facs[fi].port], WK_FACTORY, arg(1), arg(3), arg(4), 0);
+}
+
+// -- the scheduler --
+
+static int deadlock(void)
+{
+    static const char *states[] = { "free", "ready", "running", "blocked", "suspended", "dead" };
+    static const char *kinds[] = { "-", "NtWaitForAlertByThreadId", "wait on objects", "NtRemoveIoCompletion", "NtWaitForWorkViaWorkerFactory", "NtDelayExecution" };
+
+    fprintf(stderr, "nt-boot: ALL THREADS ARE BLOCKED and no timeout is pending: nothing can wake them (deadlock, or the program is idle)\n");
+    for (int i = 0; i < MAX_THREADS; i++) {
+        char a[160], b[160];
+
+        if (thr[i].state == TS_FREE || thr[i].state == TS_DEAD) continue;
+        fprintf(stderr, "  thread %#x%s: %s, %s\n    pc=%s lr=%s\n", thr[i].tid, i == 0 ? " (main)" : "", states[thr[i].state], kinds[thr[i].wait],
+                symbolize(thr[i].cpu.r[15], a, sizeof a), symbolize(thr[i].cpu.r[14], b, sizeof b));
+    }
+    return 127;
+}
+
+// The calling thread can no longer run (it blocked, died or yielded): load the next ready one into K.cpu. When every
+// thread waits, the clock jumps to the first deadline. Returns 0, or 127 when nothing can ever run again.
+static int schedule(void)
+{
+    uint64_t icount = K.cpu.icount;
+
+    thr[cur].cpu = K.cpu;           // also when the same thread continues: a wake may write its saved r0
+    for (;;) {
+        uint64_t now = now_ns(), earliest = NT_FOREVER;
+        int next = -1;
+
+        for (int i = 0; i < MAX_THREADS; i++) {
+            if (thr[i].state != TS_BLOCKED || thr[i].deadline == NT_FOREVER) continue;
+            if (thr[i].deadline <= now) wake(i, thr[i].wait == WK_SLEEP ? STATUS_SUCCESS : STATUS_TIMEOUT);
+            else if (thr[i].deadline < earliest) earliest = thr[i].deadline;
+        }
+        for (int j = 1; j <= MAX_THREADS && next < 0; j++)
+            if (thr[(cur + j) % MAX_THREADS].state == TS_READY) next = (cur + j) % MAX_THREADS;
+        if (next >= 0) {
+            cur = next;
+            K.cpu = thr[cur].cpu;
+            K.cpu.icount = icount;
+            thr[cur].state = TS_RUNNING;
+            return 0;
+        }
+        if (earliest == NT_FOREVER) return deadlock();
+        skew_ns += earliest - now;
+    }
+}
+
 static const svc_impl impls[] = {
     { "NtRaiseHardError", sys_hard_error },
     { "NtTestAlert", sys_ok },
@@ -684,19 +2428,38 @@ static const svc_impl impls[] = {
     { "NtSetInformationThread", sys_ok },
     { "NtSetInformationProcess", sys_ok },
     { "NtQueryInformationProcess", sys_query_information_process },
-    { "NtOpenKey", sys_not_found },
-    { "NtOpenKeyEx", sys_not_found },
+    { "NtOpenKey", sys_open_key },
+    { "NtOpenKeyEx", sys_open_key },
+    { "NtCreateKey", sys_create_key },
+    { "NtQueryValueKey", sys_query_value_key },
+    { "NtEnumerateValueKey", sys_enumerate_value_key },
+    { "NtEnumerateKey", sys_enumerate_key },
+    { "NtQueryKey", sys_query_key },
+    { "NtSetValueKey", sys_set_value_key },
+    { "NtDeleteValueKey", sys_registry_write },
+    { "NtFlushKey", sys_registry_write },
     { "NtOpenDirectoryObject", sys_open_directory_object },
-    { "NtCreateEvent", sys_create_object },
-    { "NtCreateMutant", sys_create_object },
+    { "NtCreateEvent", sys_create_event },
+    { "NtCreateMutant", sys_create_mutant },
+    { "NtOpenMutant", sys_open_mutant },
+    { "NtReleaseMutant", sys_release_mutant },
+    { "NtOpenEvent", sys_open_event },
+    { "NtCreateDirectoryObject", sys_create_directory_object },
+    { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
+    { "NtAlpcCreatePort", sys_alpc_create_port },
     { "NtCreateWaitCompletionPacket", sys_create_object },
-    { "NtCreateIoCompletion", sys_create_object },
+    { "NtCreateIoCompletion", sys_create_io_completion },
+    { "NtSetIoCompletion", sys_set_io_completion },
+    { "NtRemoveIoCompletion", sys_remove_io_completion },
     { "NtCreateTimer", sys_create_object },
     { "NtCreateTimer2", sys_create_object },
-    { "NtSetInformationWorkerFactory", sys_ok },
+    { "NtSetInformationWorkerFactory", sys_set_information_worker_factory },
+    { "NtShutdownWorkerFactory", sys_ok },
+    { "NtTraceControl", sys_status_not_supported },
     { "NtAssociateWaitCompletionPacket", sys_ok },
     { "NtCancelWaitCompletionPacket", sys_ok },
-    { "NtCreateWorkerFactory", sys_create_object },
+    { "NtCreateWorkerFactory", sys_create_worker_factory },
+    { "NtWaitForWorkViaWorkerFactory", sys_wait_for_work_via_worker_factory },
     { "NtQuerySystemInformationEx", sys_query_system_information_ex },
     { "NtApphelpCacheControl", sys_status_not_found },
     { "NtQueryInformationJobObject", sys_status_access_denied },
@@ -704,11 +2467,46 @@ static const svc_impl impls[] = {
     { "NtOpenThreadTokenEx", sys_status_no_token },
     { "NtOpenProcessToken", sys_status_no_token },
     { "NtOpenProcessTokenEx", sys_status_no_token },
-    { "NtCreateSemaphore", sys_create_object },
-    { "NtSetEvent", sys_ok },
-    { "NtResetEvent", sys_ok },
-    { "NtOpenFile", sys_open_logged },
-    { "NtOpenSection", sys_open_logged },
+    { "NtCreateSemaphore", sys_create_semaphore },
+    { "NtOpenSemaphore", sys_open_semaphore },
+    { "NtReleaseSemaphore", sys_release_semaphore },
+    { "NtSetSecurityObject", sys_ok },
+    { "NtInitializeRegistry", sys_ok },
+    { "NtReleaseWorkerFactoryWorker", sys_release_worker_factory_worker },
+    { "NtWorkerFactoryWorkerReady", sys_ok },
+    { "NtSerializeBoot", sys_ok },
+    { "NtSetSystemInformation", sys_ok },
+    { "NtCreateThreadEx", sys_create_thread_ex },
+    { "NtResumeThread", sys_resume_thread },
+    { "NtTerminateThread", sys_terminate_thread },
+    { "NtQueryInformationThread", sys_query_information_thread },
+    { "NtWaitForSingleObject", sys_wait_for_single_object },
+    { "NtWaitForMultipleObjects", sys_wait_for_multiple_objects },
+    { "NtWaitForMultipleObjects32", sys_wait_for_multiple_objects },
+    { "NtDelayExecution", sys_delay_execution },
+    { "NtYieldExecution", sys_yield_execution },
+    { "NtWaitForAlertByThreadId", sys_wait_for_alert_by_thread_id },
+    { "NtAlertThreadByThreadId", sys_alert_thread_by_thread_id },
+    { "NtQueryLicenseValue", sys_status_object_name_not_found },
+    { "NtSetEvent", sys_set_event },
+    { "NtResetEvent", sys_reset_event },
+    { "NtClearEvent", sys_reset_event },
+    { "NtOpenFile", sys_open_file },
+    { "NtCreateFile", sys_create_file },
+    { "NtQueryAttributesFile", sys_query_attributes_file },
+    { "NtQueryFullAttributesFile", sys_query_full_attributes_file },
+    { "NtQueryInformationFile", sys_query_information_file },
+    { "NtSetInformationFile", sys_set_information_file },
+    { "NtReadFile", sys_read_file },
+    { "NtQueryVolumeInformationFile", sys_query_volume_information_file },
+    { "NtOpenSection", sys_open_section },
+    { "NtCreateSection", sys_create_section },
+    { "NtDuplicateObject", sys_duplicate_object },
+    { "NtQueryDirectoryObject", sys_query_directory_object },
+    { "NtAlpcSetInformation", sys_ok },
+    { "NtMapViewOfSection", sys_map_view_of_section },
+    { "NtUnmapViewOfSection", sys_ok },
+    { "NtMakeTemporaryObject", sys_ok },
     { "NtOpenSymbolicLinkObject", sys_open_symbolic_link_object },
     { "NtQuerySymbolicLinkObject", sys_query_symbolic_link_object },
 };
@@ -744,10 +2542,10 @@ static int do_syscall(void)
 
             K.ring[slot].num = num;
             memcpy(K.ring[slot].a, a, sizeof K.ring[slot].a);
-            K.ring[slot].result = result == 0xfffffffeu ? 0 : result;
+            K.ring[slot].result = result == 0xfffffffeu || result == SVC_BLOCKED ? 0 : result;
             K.ring[slot].lr = K.cpu.r[14];
         }
-        if (result != 0xfffffffeu) K.cpu.r[0] = result;
+        if (result != 0xfffffffeu && result != SVC_BLOCKED) K.cpu.r[0] = result;
         if (K.trace)
             fprintf(stderr, "svc %-34s (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, a[0], a[1], a[2], a[3], a[4], a[5],
                     result == 0xfffffffeu ? K.cpu.r[0] : result);
@@ -800,6 +2598,9 @@ int main(int argc, char **argv)
     K.cpu.mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (K.cpu.mem == MAP_FAILED) return die("cannot map guest memory", strerror(errno));
     K.heap_next = HEAP_START;
+    ob_seed();
+    reg_seed();
+    threads_init();
 
     snprintf(path, sizeof path, "%s/ntdll.dll", K.dir);
     if ((rc = load_image("ntdll.dll", path))) return rc;
@@ -817,6 +2618,8 @@ int main(int argc, char **argv)
     // Initial CONTEXT: the thread will run RtlUserThreadStart(entry, peb) once the loader calls NtContinue.
     init = pe_export(K.cpu.mem + ntdll->base, ntdll->size, ntdll->base, "RtlUserThreadStart");
     if (!init) return die("ntdll.dll", "no RtlUserThreadStart export");
+    K.rtl_start = init;
+    K.ntdll_base = ntdll->base;
     wr32(CONTEXT_ADDR + 0x04, prog->entry | 1);                 // r0
     wr32(CONTEXT_ADDR + 0x08, PEB);                                 // r1
     wr32(CONTEXT_ADDR + 0x38, STACK_BASE - 0x20);                   // sp
@@ -825,6 +2628,7 @@ int main(int argc, char **argv)
     wr32(CONTEXT_ADDR + 0x44, 0x01000000);                          // cpsr: Thumb
     init = pe_export(K.cpu.mem + ntdll->base, ntdll->size, ntdll->base, "LdrInitializeThunk");
     if (!init) return die("ntdll.dll", "no LdrInitializeThunk export");
+    K.ldr_init = init;
 
     K.cpu.r[0] = CONTEXT_ADDR;
     K.cpu.r[1] = ntdll->base;
@@ -853,8 +2657,9 @@ int main(int argc, char **argv)
             if (K.itrace_from && K.cpu.icount >= K.itrace_from && K.cpu.icount < K.itrace_to) {
                 char a[160];
 
-                fprintf(stderr, "i%llu %s %02x%02x %02x%02x r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x\n", (unsigned long long)K.cpu.icount, symbolize(pc0, a, sizeof a),
-                        K.cpu.mem[pc0 + 1], K.cpu.mem[pc0], K.cpu.mem[pc0 + 3], K.cpu.mem[pc0 + 2], K.cpu.r[0], K.cpu.r[1], K.cpu.r[2], K.cpu.r[3], K.cpu.r[4], K.cpu.r[5]);
+                fprintf(stderr, "i%llu %s %02x%02x %02x%02x r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x r8=%x\n", (unsigned long long)K.cpu.icount, symbolize(pc0, a, sizeof a),
+                        K.cpu.mem[pc0 + 1], K.cpu.mem[pc0], K.cpu.mem[pc0 + 3], K.cpu.mem[pc0 + 2], K.cpu.r[0], K.cpu.r[1], K.cpu.r[2], K.cpu.r[3], K.cpu.r[4], K.cpu.r[5],
+                        K.cpu.r[6], K.cpu.r[7], K.cpu.r[8]);
             }
             st = thumb_run_one(&K.cpu);
             if (K.watch && rd32(K.watch) != before) {
@@ -867,13 +2672,23 @@ int main(int argc, char **argv)
         if (st == STEP_OK) continue;
         if (st == STEP_SVC) {
             if ((rc = do_syscall())) return rc;
+            if (!K.exited && thr[cur].state != TS_RUNNING && (rc = schedule())) return rc;
+            continue;
+        }
+        if (st == STEP_UDF && K.cpu.svc_imm == 0xfa) {
+            // ntdll's ReadTimeStampCounter is "push {r11, lr}; mov r11, sp; udf #0xfa; pop {r11, pc}": the undefined instruction
+            // is a trap to the kernel. Assumed (not documented): the kernel answers with a 64-bit counter in r0:r1.
+            uint64_t t = now_ns();
+
+            K.cpu.r[0] = (uint32_t)t;
+            K.cpu.r[1] = (uint32_t)(t >> 32);
             continue;
         }
         {
             char what[96];
 
             snprintf(what, sizeof what, "%s (fault address %#x)", st == STEP_MEM_FAULT ? "MEMORY FAULT" : st == STEP_UNSUPPORTED ? "UNSUPPORTED INSTRUCTION" :
-                     st == STEP_ARM_STATE ? "BRANCH TO ARM STATE" : "BREAKPOINT", K.cpu.fault_addr);
+                     st == STEP_ARM_STATE ? "BRANCH TO ARM STATE" : st == STEP_UDF ? "UNDEFINED INSTRUCTION (udf)" : "BREAKPOINT", K.cpu.fault_addr);
             report(what);
         }
         return 126;
