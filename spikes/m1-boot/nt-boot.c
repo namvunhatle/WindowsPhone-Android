@@ -2122,6 +2122,10 @@ static factory facs[MAX_FACTORIES];
 static int nfacs, cur;
 static uint64_t skew_ns;
 
+// The address space of thread i. A blocked thread's saved cpu.mem is its process memory; the running thread uses
+// K.cpu.mem, which is loaded at every switch. Waking a thread from another process must write through this, not wr32.
+static uint8_t *thread_mem(int i) { return i == cur ? K.cpu.mem : thr[i].cpu.mem; }
+
 static uint64_t now_ns(void)
 {
     struct timespec ts;
@@ -2607,17 +2611,16 @@ static void factory_spawn(int fi)
 }
 
 // What NtWaitForWorkViaWorkerFactory reports besides the packets: how many, and the deferred work (always none).
-static void worker_result(uint32_t returned, uint32_t deferred, uint32_t count)
+// `mem` is the address space of the thread the packet is for, which is not always the running thread's.
+static void worker_result(uint8_t *mem, uint32_t returned, uint32_t deferred, uint32_t count)
 {
-    if (returned && in_guest(returned, 4)) wr32(returned, count);
-    if (deferred && in_guest(deferred, 16)) memset(K.cpu.mem + deferred, 0, 16);
+    if (returned && in_guest(returned, 4)) mem_wr32(mem, returned, count);
+    if (deferred && in_guest(deferred, 16)) memset(mem + deferred, 0, 16);
 }
 
 // Trace aid (-t): show what a worker thread gets back from NtWaitForWorkViaWorkerFactory (the whole packet buffer).
-static void worker_trace(const thread *t, uint32_t buf, uint32_t cap, uint32_t returned, const char *what)
+static void worker_trace(const uint8_t *mem, const thread *t, uint32_t buf, uint32_t cap, uint32_t returned, const char *what)
 {
-    const uint8_t *mem = t == &thr[cur] ? K.cpu.mem : t->cpu.mem;
-
     if (!K.trace || !buf || !in_guest(buf, 16)) return;
     fprintf(stderr, "nt-boot: worker wait %s tid %#x packets %#x capacity %u returned %u:", what, t->tid, buf, cap, returned);
     for (uint32_t i = 0; i < cap && i < 8 && in_guest(buf + 16 * i, 16); i++) {
@@ -2629,16 +2632,18 @@ static void worker_trace(const thread *t, uint32_t buf, uint32_t cap, uint32_t r
     fputc('\n', stderr);
 }
 
-static void fill_packet(const thread *t, const ioq_packet *pk)
+// Fill the packet into thread t's buffers. `mem` is t's address space: a port pump can run in another process's
+// syscall, and the packet belongs to the waiter's memory, not to the caller's.
+static void fill_packet(uint8_t *mem, const thread *t, const ioq_packet *pk)
 {
     if (t->wait == WK_PORT) {
-        if (t->out[0] && in_guest(t->out[0], 4)) wr32(t->out[0], pk->key);
-        if (t->out[1] && in_guest(t->out[1], 4)) wr32(t->out[1], pk->apc);
-        if (t->out[2] && in_guest(t->out[2], 8)) { wr32(t->out[2], pk->status); wr32(t->out[2] + 4, pk->info); }
+        if (t->out[0] && in_guest(t->out[0], 4)) mem_wr32(mem, t->out[0], pk->key);
+        if (t->out[1] && in_guest(t->out[1], 4)) mem_wr32(mem, t->out[1], pk->apc);
+        if (t->out[2] && in_guest(t->out[2], 8)) { mem_wr32(mem, t->out[2], pk->status); mem_wr32(mem, t->out[2] + 4, pk->info); }
     } else {                                   // worker: FILE_IO_COMPLETION_INFORMATION, packets returned, no deferred work
-        if (in_guest(t->out[0], 16)) { wr32(t->out[0], pk->key); wr32(t->out[0] + 4, pk->apc); wr32(t->out[0] + 8, pk->status); wr32(t->out[0] + 12, pk->info); }
-        worker_result(t->out[1], t->out[2], 1);
-        worker_trace(t, t->out[0], t->cap, 1, "packet");
+        if (in_guest(t->out[0], 16)) { mem_wr32(mem, t->out[0], pk->key); mem_wr32(mem, t->out[0] + 4, pk->apc); mem_wr32(mem, t->out[0] + 8, pk->status); mem_wr32(mem, t->out[0] + 12, pk->info); }
+        worker_result(mem, t->out[1], t->out[2], 1);
+        worker_trace(mem, t, t->out[0], t->cap, 1, "packet");
     }
 }
 
@@ -2655,7 +2660,7 @@ static void port_pump(int po)
             if (thr[i].state == TS_BLOCKED && thr[i].port == po && (thr[i].wait == WK_PORT || thr[i].wait == WK_FACTORY)) break;
         if (i == MAX_THREADS) break;
         ioq_pop(p->q, &pk);
-        fill_packet(&thr[i], &pk);
+        fill_packet(thread_mem(i), &thr[i], &pk);
         wake(i, STATUS_SUCCESS);
     }
     for (int fi = 0; fi < nfacs; fi++)
@@ -2704,7 +2709,7 @@ static uint32_t take_packet(object *p, int kind, uint32_t o0, uint32_t o1, uint3
 
     t->wait = kind;
     t->out[0] = o0; t->out[1] = o1; t->out[2] = o2;
-    if (ioq_pop(p->q, &pk) == 0) { fill_packet(t, &pk); t->wait = WK_NONE; return STATUS_SUCCESS; }
+    if (ioq_pop(p->q, &pk) == 0) { fill_packet(K.cpu.mem, t, &pk); t->wait = WK_NONE; return STATUS_SUCCESS; }
     t->deadline = deadline_from(timeout_ptr);
     if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; t->wait = WK_NONE; return STATUS_TIMEOUT; }
     t->state = TS_BLOCKED;
@@ -2768,8 +2773,10 @@ static uint32_t sys_release_worker_factory_worker(kernel *k)
     if (fi < 0) return STATUS_INVALID_HANDLE;
     for (int i = 0; i < MAX_THREADS; i++)
         if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_FACTORY && thr[i].fac == fi) {
-            if (in_guest(thr[i].out[0], 16)) memset(K.cpu.mem + thr[i].out[0], 0, 16);
-            worker_result(thr[i].out[1], thr[i].out[2], 1);   // the release packet: all zero
+            uint8_t *mem = thread_mem(i);
+
+            if (in_guest(thr[i].out[0], 16)) memset(mem + thr[i].out[0], 0, 16);
+            worker_result(mem, thr[i].out[1], thr[i].out[2], 1);   // the release packet: all zero
             wake(i, STATUS_SUCCESS);
             return STATUS_SUCCESS;
         }
@@ -2790,8 +2797,8 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
     if (!ioq_count(objs[facs[fi].port].q) && facs[fi].credits) {      // a release is waiting: an empty packet
         facs[fi].credits--;
         if (in_guest(arg(1), 16)) memset(K.cpu.mem + arg(1), 0, 16);
-        worker_result(arg(3), arg(4), 1);   // the release packet: all zero
-        worker_trace(&thr[cur], arg(1), arg(2), 1, "release");
+        worker_result(K.cpu.mem, arg(3), arg(4), 1);   // the release packet: all zero
+        worker_trace(K.cpu.mem, &thr[cur], arg(1), arg(2), 1, "release");
         return STATUS_SUCCESS;
     }
     return take_packet(&objs[facs[fi].port], WK_FACTORY, arg(1), arg(3), arg(4), 0);
@@ -2824,7 +2831,6 @@ static uint32_t alpc_msgid;
 static struct { uint32_t id; int client; } alpc_pend[32];
 
 static void alpc_new(int o, int kind) { memset(&ap[o], 0, sizeof ap[o]); ap[o].kind = kind; ap[o].peer = -1; ap[o].comp = -1; }
-static uint8_t *thread_mem(int i) { return i == cur ? K.cpu.mem : thr[i].cpu.mem; }
 
 // Write message m into thread i's buffer `buf` (length in `lenp`). 0 or STATUS_BUFFER_TOO_SMALL.
 static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, const amsg *m)
@@ -3007,6 +3013,27 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
         if (ci >= 0) wake(ci, 0xC0000041u);                              // STATUS_PORT_CONNECTION_REFUSED
     }
     return STATUS_SUCCESS;
+}
+
+// NtAlpcOpenSenderProcess(handle *, port, client id, flags, desired access): a process handle for the sender of a
+// received message. The thread pool opens the sender of every connection request and refuses the connection when it
+// cannot, so this must succeed for the real smss to accept its child. The real smss passes the received PORT_MESSAGE
+// itself as this argument (pid at +8, as its own code shows), while the documented form is a bare CLIENT_ID; accept
+// the message form when the first word is not a live process id.
+static uint32_t sys_alpc_open_sender_process(kernel *k)
+{
+    uint32_t hp = arg(0), cid = arg(2), pid;
+    int pi = -1;
+
+    (void)k;
+    if (!in_guest(hp, 4)) return STATUS_ACCESS_VIOLATION;
+    if (!cid || !in_guest(cid, 0x18)) return 0xC000000Du;               // STATUS_INVALID_PARAMETER
+    pid = rd32(cid);
+    for (int i = 0; i < nprocs; i++) if (procs[i].mem && procs[i].pid == pid) { pi = i; break; }
+    if (pi < 0 && (pid = rd32(cid + 8)) != 0)                           // a PORT_MESSAGE: ClientId.UniqueProcess at +8
+        for (int i = 0; i < nprocs; i++) if (procs[i].mem && procs[i].pid == pid) { pi = i; break; }
+    if (pi < 0 || procs[pi].obj < 0) return 0xC000000Du;
+    return put_handle(hp, procs[pi].obj);
 }
 
 // NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length, receive attrs, timeout).
@@ -3211,6 +3238,7 @@ static const svc_impl impls[] = {
     { "NtQueryDirectoryObject", sys_query_directory_object },
     { "NtAlpcSetInformation", sys_alpc_set_information },
     { "NtAlpcAcceptConnectPort", sys_alpc_accept_connect_port },
+    { "NtAlpcOpenSenderProcess", sys_alpc_open_sender_process },
     { "NtMapViewOfSection", sys_map_view_of_section },
     { "NtUnmapViewOfSection", sys_ok },
     { "NtMakeTemporaryObject", sys_ok },
