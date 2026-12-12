@@ -64,6 +64,9 @@ struct kernel {
     const char *svc_name[MAX_SVC];
     uint32_t heap_next;
     int trace, keep_going, exited, status;
+    uint32_t full_status;
+    struct { uint32_t num, a[4], result, lr; } ring[48];
+    unsigned ring_n;
 };
 
 static kernel K;
@@ -288,6 +291,23 @@ static const char *symbolize(uint32_t a, char *buf, size_t n)
 
 static uint32_t arg(unsigned i) { return i < 4 ? K.cpu.r[i] : rd32(K.cpu.r[13] + 4 * (i - 4)); }
 
+static const char *symbolize(uint32_t a, char *buf, size_t n);
+
+// The last system calls with their results, oldest first: the context of whatever went wrong.
+static void dump_ring(void)
+{
+    unsigned count = K.ring_n < 48 ? K.ring_n : 48;
+    char buf[160];
+
+    fprintf(stderr, "  last %u system calls (name args... -> result, caller):\n", count);
+    for (unsigned i = 0; i < count; i++) {
+        const typeof(K.ring[0]) *e = &K.ring[(K.ring_n - count + i) % 48];
+
+        fprintf(stderr, "    %-30s %#x %#x %#x %#x -> %#x  %s\n", e->num < MAX_SVC && K.svc_name[e->num] ? K.svc_name[e->num] : "?", e->a[0], e->a[1], e->a[2],
+                e->a[3], e->result, symbolize(e->lr, buf, sizeof buf));
+    }
+}
+
 static uint32_t sys_close(kernel *k) { (void)k; return STATUS_SUCCESS; }
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
 static uint32_t sys_not_found(kernel *k) { (void)k; return STATUS_OBJECT_NAME_NOT_FOUND; }
@@ -297,6 +317,7 @@ static uint32_t sys_terminate_process(kernel *k)
     uint32_t h = arg(0);
 
     if (h != 0 && h != 0xffffffffu) return STATUS_INVALID_HANDLE;
+    k->full_status = arg(1);
     k->status = (int)(arg(1) & 0xff);
     k->exited = 1;
     return STATUS_SUCCESS;
@@ -416,7 +437,7 @@ static uint32_t sys_query_system_information(kernel *k)
         if (len >= need && in_guest(buf, need)) wr32(buf, 0x80000000u);
         break;
     default:
-        fprintf(stderr, "nt-boot: NtQuerySystemInformation class %#x not handled\n", cls);
+        fprintf(stderr, "nt-boot: NtQuerySystemInformation class %#x (buffer %u bytes) not handled\n", cls, len);
         return STATUS_INVALID_INFO_CLASS;
     }
     if (ret && in_guest(ret, 4)) wr32(ret, need);
@@ -460,7 +481,33 @@ static uint32_t sys_query_virtual_memory(kernel *k)
     return STATUS_INVALID_INFO_CLASS;
 }
 
+static uint32_t sys_hard_error(kernel *k)
+{
+    uint32_t status = arg(0), count = arg(1), mask = arg(2), params = arg(3);
+
+    (void)k;
+    fprintf(stderr, "nt-boot: NtRaiseHardError status=%#x, %u parameter(s)\n", status, count);
+    for (uint32_t i = 0; i < count && i < 5 && in_guest(params + 4 * i, 4); i++) {
+        uint32_t p = rd32(params + 4 * i);
+
+        fprintf(stderr, "  param[%u] = %#x", i, p);
+        if (((mask >> i) & 1) && in_guest(p, 8)) {
+            uint32_t len = K.cpu.mem[p] | K.cpu.mem[p + 1] << 8, buf = rd32(p + 4);
+
+            fprintf(stderr, "  \"");
+            for (uint32_t j = 0; j + 1 < len && in_guest(buf + j, 2); j += 2) fputc(K.cpu.mem[buf + j], stderr);
+            fprintf(stderr, "\"");
+        }
+        fputc('\n', stderr);
+    }
+    dump_ring();
+    return STATUS_SUCCESS;
+}
+
 static const svc_impl impls[] = {
+    { "NtRaiseHardError", sys_hard_error },
+    { "NtTestAlert", sys_ok },
+    { "NtTraceEvent", sys_ok },
     { "NtQueryVirtualMemory", sys_query_virtual_memory },
     { "NtQueryPerformanceCounter", sys_query_performance_counter },
     { "NtQuerySystemInformation", sys_query_system_information },
@@ -503,6 +550,14 @@ static int do_syscall(void)
     for (size_t i = 0; name && i < sizeof impls / sizeof *impls; i++) {
         if (strcmp(impls[i].name, name) != 0) continue;
         result = impls[i].fn(&K);
+        {
+            unsigned slot = K.ring_n++ % 48;
+
+            K.ring[slot].num = num;
+            memcpy(K.ring[slot].a, a, sizeof K.ring[slot].a);
+            K.ring[slot].result = result == 0xfffffffeu ? 0 : result;
+            K.ring[slot].lr = K.cpu.r[14];
+        }
         if (result != 0xfffffffeu) K.cpu.r[0] = result;
         if (K.trace)
             fprintf(stderr, "svc %-34s (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, a[0], a[1], a[2], a[3], a[4], a[5],
@@ -513,6 +568,14 @@ static int do_syscall(void)
         fprintf(stderr, "unimplemented %-30s (%#x %#x %#x %#x | %#x %#x) caller %s\n", name ? name : "?", a[0], a[1], a[2], a[3], a[4], a[5],
                 symbolize(K.cpu.r[14], caller, sizeof caller));
         K.cpu.r[0] = STATUS_NOT_IMPLEMENTED;
+        {
+            unsigned slot = K.ring_n++ % 48;
+
+            K.ring[slot].num = num;
+            memcpy(K.ring[slot].a, a, sizeof K.ring[slot].a);
+            K.ring[slot].result = STATUS_NOT_IMPLEMENTED;
+            K.ring[slot].lr = K.cpu.r[14];
+        }
         return 0;
     }
     report("UNIMPLEMENTED SYSTEM CALL");
@@ -597,6 +660,7 @@ int main(int argc, char **argv)
         }
         return 126;
     }
-    fprintf(stderr, "nt-boot: process exited, status %d, insns=%llu\n", K.status, (unsigned long long)K.cpu.icount);
+    fprintf(stderr, "nt-boot: process exited, status %#x, insns=%llu\n", K.full_status, (unsigned long long)K.cpu.icount);
+    if (K.full_status) dump_ring();
     return K.status;
 }
