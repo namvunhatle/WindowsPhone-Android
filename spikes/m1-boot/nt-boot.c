@@ -208,7 +208,7 @@ static void build_peb_mem(uint8_t *mem, uint32_t image_base)
 static void build_process(const char *image_path, uint32_t exe_base, uint32_t ntdll_base)
 {
     uint32_t p = PARAMS, env;
-    static const char env_block[] = "Path=C:\\Windows\\System32";
+    static const char env_block[] = "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32";
 
     (void)ntdll_base;
     // Environment block: NAME=value\0 ... \0\0 in UTF-16.
@@ -404,7 +404,7 @@ static void dump_ring(void)
 // A small object namespace: directories, events, symbolic links and ports, found by full path
 // (case-insensitive), and a handle table pointing into it. Files, sections and registry keys come later.
 
-enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_PROCESS, OB_OTHER };
+enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_PROCESS, OB_TOKEN, OB_OTHER };
 #define MAX_OBJECTS 512
 #define MAX_HANDLES 1024
 #define HANDLE_BASE 0x100u
@@ -991,6 +991,21 @@ static uint32_t sys_enumerate_value_key(kernel *k)
     (void)k;
     if (!o) return STATUS_INVALID_HANDLE;
     if (key_value_at(o, arg(1), &v) != 0) return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
+    if (K.trace) {
+        fprintf(stderr, "nt-boot: NtEnumerateValueKey \"%s\" [%u] = \"%s\" type %u len %u\n", o->name, arg(1), v.name, v.type, v.len);
+        if (v.data && v.len && v.len <= 600) {
+            fprintf(stderr, "  data:");
+            for (uint32_t q = 0; q < v.len; q++) {
+                if (v.type == 1 || v.type == 2 || v.type == 7) {        // UTF-16 text
+                    uint16_t w;
+                    memcpy(&w, v.data + q, 2);
+                    if (w >= 0x20 && w < 0x7f) fputc(w, stderr); else if (!w) fputc('|', stderr); else fputc('?', stderr);
+                    q++;
+                } else fputc(v.data[q] >= 0x20 && v.data[q] < 0x7f ? v.data[q] : '.', stderr);
+            }
+            fputc('\n', stderr);
+        }
+    }
     return reg_value_info(&v, arg(2), arg(3), arg(4), arg(5));
 }
 
@@ -1427,6 +1442,7 @@ static const char *ob_type_name(int type)
     case OB_IOPORT: return "IoCompletion";
     case OB_FACTORY: return "TpWorkerFactory";
     case OB_PROCESS: return "Process";
+    case OB_TOKEN: return "Token";
     default: return "Object";
     }
 }
@@ -1851,6 +1867,53 @@ static uint32_t sys_status_object_name_not_found(kernel *k) { (void)k; return ST
 static uint32_t sys_status_not_supported(kernel *k) { (void)k; return 0xC00000BBu; }
 static uint32_t sys_status_not_found(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
 static uint32_t sys_status_no_token(kernel *k) { (void)k; return 0xC000007Cu; }
+
+// NtOpenThreadToken(thread, access, open as self, handle *): a token object exists, so code that impersonates an
+// ALPC client and then inspects its token can continue. The token's identity and groups are not modelled.
+static int token_obj = -1;
+
+static uint32_t sys_open_thread_token(kernel *k)
+{
+    uint32_t ph = arg(3);
+
+    (void)k;
+    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
+    if (token_obj < 0) token_obj = ob_add(OB_TOKEN, "", NULL);
+    return put_handle(ph, token_obj);
+}
+
+// NtAdjustPrivilegesToken(token, disable all, new state, length, previous state *, return length *): privileges are
+// not modelled, so every adjustment succeeds and the previous state is empty.
+static uint32_t sys_adjust_privileges_token(kernel *k)
+{
+    uint32_t prev = arg(4), retlen = arg(5);
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_TOKEN) return STATUS_INVALID_HANDLE;
+    if (prev && in_guest(prev, 0x10)) memset(K.cpu.mem + prev, 0, 0x10);
+    if (retlen && in_guest(retlen, 4)) wr32(retlen, 0x10);
+    return STATUS_SUCCESS;
+}
+
+// NtQueryInformationToken(handle, class, buffer, length, return length *): only TokenStatistics, and it describes an
+// impersonation token of SYSTEM, which is what the ALPC servers (running as SYSTEM) see.
+static uint32_t sys_query_information_token(kernel *k)
+{
+    uint32_t buf = arg(2), len = arg(3), ret = arg(4);
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_TOKEN) return STATUS_INVALID_HANDLE;
+    if (arg(1) != 10) return STATUS_INVALID_INFO_CLASS;                  // TokenStatistics
+    if (len < 0x38 || !in_guest(buf, 0x38)) return 0xC0000004u;          // STATUS_INFO_LENGTH_MISMATCH
+    memset(K.cpu.mem + buf, 0, 0x38);
+    wr32(buf + 0x08, 0x3e7);                                             // AuthenticationId.LowPart: SYSTEM
+    wr32(buf + 0x18, 2);                                                 // TokenType: TokenImpersonation
+    wr32(buf + 0x1c, 2);                                                 // ImpersonationLevel: SecurityImpersonation
+    if (ret && in_guest(ret, 4)) wr32(ret, 0x38);
+    return STATUS_SUCCESS;
+}
 static uint32_t sys_status_access_denied(kernel *k) { (void)k; return 0xC0000022u; }
 
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
@@ -2067,7 +2130,19 @@ static uint32_t sys_hard_error(kernel *k)
     uint32_t status = arg(0), count = arg(1), mask = arg(2), params = arg(3);
 
     (void)k;
-    fprintf(stderr, "nt-boot: NtRaiseHardError status=%#x, %u parameter(s)\n", status, count);
+    fprintf(stderr, "nt-boot: NtRaiseHardError status=%#x, %u parameter(s), caller %s, insn %llu\n", status, count,
+            symbolize(K.cpu.r[14], (char[160]){0}, 160), (unsigned long long)K.cpu.icount);
+    if (K.trace) {
+        uint32_t tb = rd32(0x411608);
+
+        fprintf(stderr, "  fatal function called from %s\n", symbolize(rd32(K.cpu.r[13] + 36), (char[160]){0}, 160));
+
+        fprintf(stderr, "  subsystem table %#x:", tb);
+        for (int q = 0; tb && q < 8 && in_guest(tb + 24u * q, 24); q++)
+            fprintf(stderr, " [%d: %x %x %x %x %x %x]", q, rd32(tb + 24u * q), rd32(tb + 24u * q + 4), rd32(tb + 24u * q + 8),
+                    rd32(tb + 24u * q + 12), rd32(tb + 24u * q + 16), rd32(tb + 24u * q + 20));
+        fputc('\n', stderr);
+    }
     for (uint32_t i = 0; i < count && i < 5 && in_guest(params + 4 * i, 4); i++) {
         uint32_t p = rd32(params + 4 * i);
 
@@ -2108,6 +2183,7 @@ typedef struct {
     uint64_t deadline;          // virtual ns, NT_FOREVER = none
     int nwait, wait_obj[MAX_WAIT], wait_all;
     int port;                   // WK_PORT, WK_FACTORY: the completion port object
+    uint32_t cap;               // WK_FACTORY: capacity (in packets) of the buffer out[0]
     uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*; WK_ALPC message*, length*, request id (0: any); WK_CONNECT message*, length*
     int obj;                    // the thread's own object
     int fac, fresh;             // worker thread of this factory; has not asked for work yet
@@ -2120,6 +2196,10 @@ static thread thr[MAX_THREADS];
 static factory facs[MAX_FACTORIES];
 static int nfacs, cur;
 static uint64_t skew_ns;
+
+// The address space of thread i. A blocked thread's saved cpu.mem is its process memory; the running thread uses
+// K.cpu.mem, which is loaded at every switch. Waking a thread from another process must write through this, not wr32.
+static uint8_t *thread_mem(int i) { return i == cur ? K.cpu.mem : thr[i].cpu.mem; }
 
 static uint64_t now_ns(void)
 {
@@ -2606,21 +2686,39 @@ static void factory_spawn(int fi)
 }
 
 // What NtWaitForWorkViaWorkerFactory reports besides the packets: how many, and the deferred work (always none).
-static void worker_result(uint32_t returned, uint32_t deferred, uint32_t count)
+// `mem` is the address space of the thread the packet is for, which is not always the running thread's.
+static void worker_result(uint8_t *mem, uint32_t returned, uint32_t deferred, uint32_t count)
 {
-    if (returned && in_guest(returned, 4)) wr32(returned, count);
-    if (deferred && in_guest(deferred, 16)) memset(K.cpu.mem + deferred, 0, 16);
+    if (returned && in_guest(returned, 4)) mem_wr32(mem, returned, count);
+    if (deferred && in_guest(deferred, 16)) memset(mem + deferred, 0, 16);
 }
 
-static void fill_packet(const thread *t, const ioq_packet *pk)
+// Trace aid (-t): show what a worker thread gets back from NtWaitForWorkViaWorkerFactory (the whole packet buffer).
+static void worker_trace(const uint8_t *mem, const thread *t, uint32_t buf, uint32_t cap, uint32_t returned, const char *what)
+{
+    if (!K.trace || !buf || !in_guest(buf, 16)) return;
+    fprintf(stderr, "nt-boot: worker wait %s tid %#x packets %#x capacity %u returned %u:", what, t->tid, buf, cap, returned);
+    for (uint32_t i = 0; i < cap && i < 8 && in_guest(buf + 16 * i, 16); i++) {
+        uint32_t w[4];
+
+        memcpy(w, mem + buf + 16 * i, 16);
+        fprintf(stderr, " [%u: %x %x %x %x]", i, w[0], w[1], w[2], w[3]);
+    }
+    fputc('\n', stderr);
+}
+
+// Fill the packet into thread t's buffers. `mem` is t's address space: a port pump can run in another process's
+// syscall, and the packet belongs to the waiter's memory, not to the caller's.
+static void fill_packet(uint8_t *mem, const thread *t, const ioq_packet *pk)
 {
     if (t->wait == WK_PORT) {
-        if (t->out[0] && in_guest(t->out[0], 4)) wr32(t->out[0], pk->key);
-        if (t->out[1] && in_guest(t->out[1], 4)) wr32(t->out[1], pk->apc);
-        if (t->out[2] && in_guest(t->out[2], 8)) { wr32(t->out[2], pk->status); wr32(t->out[2] + 4, pk->info); }
+        if (t->out[0] && in_guest(t->out[0], 4)) mem_wr32(mem, t->out[0], pk->key);
+        if (t->out[1] && in_guest(t->out[1], 4)) mem_wr32(mem, t->out[1], pk->apc);
+        if (t->out[2] && in_guest(t->out[2], 8)) { mem_wr32(mem, t->out[2], pk->status); mem_wr32(mem, t->out[2] + 4, pk->info); }
     } else {                                   // worker: FILE_IO_COMPLETION_INFORMATION, packets returned, no deferred work
-        if (in_guest(t->out[0], 16)) { wr32(t->out[0], pk->key); wr32(t->out[0] + 4, pk->apc); wr32(t->out[0] + 8, pk->status); wr32(t->out[0] + 12, pk->info); }
-        worker_result(t->out[1], t->out[2], 1);
+        if (in_guest(t->out[0], 16)) { mem_wr32(mem, t->out[0], pk->key); mem_wr32(mem, t->out[0] + 4, pk->apc); mem_wr32(mem, t->out[0] + 8, pk->status); mem_wr32(mem, t->out[0] + 12, pk->info); }
+        worker_result(mem, t->out[1], t->out[2], 1);
+        worker_trace(mem, t, t->out[0], t->cap, 1, "packet");
     }
 }
 
@@ -2637,7 +2735,7 @@ static void port_pump(int po)
             if (thr[i].state == TS_BLOCKED && thr[i].port == po && (thr[i].wait == WK_PORT || thr[i].wait == WK_FACTORY)) break;
         if (i == MAX_THREADS) break;
         ioq_pop(p->q, &pk);
-        fill_packet(&thr[i], &pk);
+        fill_packet(thread_mem(i), &thr[i], &pk);
         wake(i, STATUS_SUCCESS);
     }
     for (int fi = 0; fi < nfacs; fi++)
@@ -2686,7 +2784,7 @@ static uint32_t take_packet(object *p, int kind, uint32_t o0, uint32_t o1, uint3
 
     t->wait = kind;
     t->out[0] = o0; t->out[1] = o1; t->out[2] = o2;
-    if (ioq_pop(p->q, &pk) == 0) { fill_packet(t, &pk); t->wait = WK_NONE; return STATUS_SUCCESS; }
+    if (ioq_pop(p->q, &pk) == 0) { fill_packet(K.cpu.mem, t, &pk); t->wait = WK_NONE; return STATUS_SUCCESS; }
     t->deadline = deadline_from(timeout_ptr);
     if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; t->wait = WK_NONE; return STATUS_TIMEOUT; }
     t->state = TS_BLOCKED;
@@ -2750,8 +2848,10 @@ static uint32_t sys_release_worker_factory_worker(kernel *k)
     if (fi < 0) return STATUS_INVALID_HANDLE;
     for (int i = 0; i < MAX_THREADS; i++)
         if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_FACTORY && thr[i].fac == fi) {
-            if (in_guest(thr[i].out[0], 16)) memset(K.cpu.mem + thr[i].out[0], 0, 16);
-            worker_result(thr[i].out[1], thr[i].out[2], 1);   // the release packet: all zero
+            uint8_t *mem = thread_mem(i);
+
+            if (in_guest(thr[i].out[0], 16)) memset(mem + thr[i].out[0], 0, 16);
+            worker_result(mem, thr[i].out[1], thr[i].out[2], 1);   // the release packet: all zero
             wake(i, STATUS_SUCCESS);
             return STATUS_SUCCESS;
         }
@@ -2768,10 +2868,12 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
     (void)k;
     if (fi < 0) return STATUS_INVALID_HANDLE;
     thr[cur].fresh = 0;
+    thr[cur].cap = arg(2);
     if (!ioq_count(objs[facs[fi].port].q) && facs[fi].credits) {      // a release is waiting: an empty packet
         facs[fi].credits--;
         if (in_guest(arg(1), 16)) memset(K.cpu.mem + arg(1), 0, 16);
-        worker_result(arg(3), arg(4), 1);   // the release packet: all zero
+        worker_result(K.cpu.mem, arg(3), arg(4), 1);   // the release packet: all zero
+        worker_trace(K.cpu.mem, &thr[cur], arg(1), arg(2), 1, "release");
         return STATUS_SUCCESS;
     }
     return take_packet(&objs[facs[fi].port], WK_FACTORY, arg(1), arg(3), arg(4), 0);
@@ -2794,6 +2896,7 @@ typedef struct { uint16_t type, len; uint32_t pid, tid, id; int from; uint8_t da
 typedef struct {
     int kind;                          // 0 not a port, 1 connection, 2 server communication, 3 client communication
     int peer;                          // communication ports: the other end
+    int parent;                        // server communication ports: the connection port that accepted them
     int comp;                          // associated IO completion port object, -1 none
     uint32_t key;                      // its completion key
     amsg q[ALPC_QMAX];
@@ -2801,10 +2904,21 @@ typedef struct {
 } alpcp;
 static alpcp ap[MAX_OBJECTS];
 static uint32_t alpc_msgid;
-static struct { uint32_t id; int client; } alpc_pend[32];
+static struct { uint32_t id; int client; } alpc_pend[32];   // connection request or sync request id -> client port
 
-static void alpc_new(int o, int kind) { memset(&ap[o], 0, sizeof ap[o]); ap[o].kind = kind; ap[o].peer = -1; ap[o].comp = -1; }
-static uint8_t *thread_mem(int i) { return i == cur ? K.cpu.mem : thr[i].cpu.mem; }
+static void alpc_new(int o, int kind) { memset(&ap[o], 0, sizeof ap[o]); ap[o].kind = kind; ap[o].peer = -1; ap[o].parent = -1; ap[o].comp = -1; }
+
+static void alpc_pend_add(uint32_t id, int client)
+{
+    for (unsigned i = 0; i < 32; i++) if (!alpc_pend[i].id) { alpc_pend[i].id = id; alpc_pend[i].client = client; return; }
+}
+
+static int alpc_pend_take(uint32_t id)
+{
+    for (unsigned i = 0; i < 32; i++)
+        if (id && alpc_pend[i].id == id) { int c = alpc_pend[i].client; alpc_pend[i].id = 0; return c; }
+    return -1;
+}
 
 // Write message m into thread i's buffer `buf` (length in `lenp`). 0 or STATUS_BUFFER_TOO_SMALL.
 static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, const amsg *m)
@@ -2856,12 +2970,15 @@ static void alpc_to_waiter(int i, const amsg *m)
 }
 
 // Queue a message on port po: a waiting receiver gets it at once, otherwise it waits in the queue and the port's
-// completion port (if any) gets a packet.
+// completion port (if any) gets a packet. A server receive on the connection port also receives the messages of its
+// accepted communication ports (the real smss serves both from one callback on the connection port handle).
 static void alpc_post(int po, const amsg *m)
 {
     alpcp *a = &ap[po];
-    int i = alpc_waiter(po, m->type == ALPC_REPLY ? m->id : 0);
+    uint32_t id = m->type == ALPC_REPLY ? m->id : 0;
+    int i = alpc_waiter(po, id);
 
+    if (i < 0 && a->kind == 2 && a->parent >= 0) i = alpc_waiter(a->parent, id);
     if (i >= 0) { alpc_to_waiter(i, m); return; }
     if (a->n == ALPC_QMAX) return;
     a->q[(a->head + a->n++) % ALPC_QMAX] = *m;
@@ -2873,7 +2990,7 @@ static void alpc_post(int po, const amsg *m)
     }
 }
 
-static int alpc_pop(int po, amsg *m)
+static int alpc_pop_one(int po, amsg *m)
 {
     alpcp *a = &ap[po];
 
@@ -2882,6 +2999,17 @@ static int alpc_pop(int po, amsg *m)
     a->head = (a->head + 1) % ALPC_QMAX;
     a->n--;
     return 1;
+}
+
+// The next message a receive on po takes: its own queue, or (connection port) the queue of a communication port it
+// accepted.
+static int alpc_pop(int po, amsg *m)
+{
+    if (alpc_pop_one(po, m)) return 1;
+    if (ap[po].kind == 1)
+        for (int i = 0; i < MAX_OBJECTS; i++)
+            if (ap[i].kind == 2 && ap[i].parent == po && alpc_pop_one(i, m)) return 1;
+    return 0;
 }
 
 // NtAlpcCreatePort(handle *, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *)
@@ -2940,7 +3068,7 @@ static uint32_t sys_alpc_connect_port(kernel *k)
     m.type = ALPC_CONNECTION_REQUEST;
     m.id = ++alpc_msgid;
     m.from = c;
-    for (unsigned i = 0; i < 32; i++) if (!alpc_pend[i].id) { alpc_pend[i].id = m.id; alpc_pend[i].client = c; break; }
+    alpc_pend_add(m.id, c);
     t->deadline = deadline_from(arg(10));
     t->state = TS_BLOCKED;
     t->wait = WK_CONNECT;
@@ -2971,6 +3099,7 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
         if ((sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
         alpc_new(sp, 2);
         ap[sp].peer = client;
+        ap[sp].parent = (int)(cp - objs);
         ap[client].peer = sp;
         ap[sp].comp = ap[cp - objs].comp;                                // communication ports report to the same completion port
         ap[sp].key = ap[cp - objs].key;
@@ -2987,6 +3116,27 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
         if (ci >= 0) wake(ci, 0xC0000041u);                              // STATUS_PORT_CONNECTION_REFUSED
     }
     return STATUS_SUCCESS;
+}
+
+// NtAlpcOpenSenderProcess(handle *, port, client id, flags, desired access): a process handle for the sender of a
+// received message. The thread pool opens the sender of every connection request and refuses the connection when it
+// cannot, so this must succeed for the real smss to accept its child. The real smss passes the received PORT_MESSAGE
+// itself as this argument (pid at +8, as its own code shows), while the documented form is a bare CLIENT_ID; accept
+// the message form when the first word is not a live process id.
+static uint32_t sys_alpc_open_sender_process(kernel *k)
+{
+    uint32_t hp = arg(0), cid = arg(2), pid;
+    int pi = -1;
+
+    (void)k;
+    if (!in_guest(hp, 4)) return STATUS_ACCESS_VIOLATION;
+    if (!cid || !in_guest(cid, 0x18)) return 0xC000000Du;               // STATUS_INVALID_PARAMETER
+    pid = rd32(cid);
+    for (int i = 0; i < nprocs; i++) if (procs[i].mem && procs[i].pid == pid) { pi = i; break; }
+    if (pi < 0 && (pid = rd32(cid + 8)) != 0)                           // a PORT_MESSAGE: ClientId.UniqueProcess at +8
+        for (int i = 0; i < nprocs; i++) if (procs[i].mem && procs[i].pid == pid) { pi = i; break; }
+    if (pi < 0 || procs[pi].obj < 0) return 0xC000000Du;
+    return put_handle(hp, procs[pi].obj);
 }
 
 // NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length, receive attrs, timeout).
@@ -3014,6 +3164,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
             if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
             alpc_post(ap[po].peer, &m);
             if (flags & ALPC_SYNC_REQUEST) {
+                alpc_pend_add(m.id, po);                                 // the reply comes back by message id
                 t->deadline = deadline_from(arg(7));
                 t->state = TS_BLOCKED;
                 t->wait = WK_ALPC;
@@ -3023,8 +3174,17 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
             }
         } else if (ap[po].kind == 2) {                                   // reply from the server
             m.type = ALPC_REPLY;
+            alpc_pend_take(m.id);
             if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
             alpc_post(ap[po].peer, &m);
+        } else if (ap[po].kind == 1) {                                   // reply sent on the connection port handle
+            int ci = alpc_pend_take(m.id);
+
+            if (ci >= 0) {                                               // its request is from an accepted connection
+                m.type = ALPC_REPLY;
+                m.from = po;
+                alpc_post(ci, &m);
+            }
         }
     }
     if (recv) {
@@ -3149,8 +3309,8 @@ static const svc_impl impls[] = {
     { "NtQuerySystemInformationEx", sys_query_system_information_ex },
     { "NtApphelpCacheControl", sys_status_not_found },
     { "NtQueryInformationJobObject", sys_status_access_denied },
-    { "NtOpenThreadToken", sys_status_no_token },
-    { "NtOpenThreadTokenEx", sys_status_no_token },
+    { "NtOpenThreadToken", sys_open_thread_token },
+    { "NtOpenThreadTokenEx", sys_open_thread_token },
     { "NtOpenProcessToken", sys_status_no_token },
     { "NtOpenProcessTokenEx", sys_status_no_token },
     { "NtCreateSemaphore", sys_create_semaphore },
@@ -3166,6 +3326,8 @@ static const svc_impl impls[] = {
     { "NtResumeThread", sys_resume_thread },
     { "NtTerminateThread", sys_terminate_thread },
     { "NtQueryInformationThread", sys_query_information_thread },
+    { "NtQueryInformationToken", sys_query_information_token },
+    { "NtAdjustPrivilegesToken", sys_adjust_privileges_token },
     { "NtWaitForSingleObject", sys_wait_for_single_object },
     { "NtWaitForMultipleObjects", sys_wait_for_multiple_objects },
     { "NtWaitForMultipleObjects32", sys_wait_for_multiple_objects },
@@ -3191,6 +3353,8 @@ static const svc_impl impls[] = {
     { "NtQueryDirectoryObject", sys_query_directory_object },
     { "NtAlpcSetInformation", sys_alpc_set_information },
     { "NtAlpcAcceptConnectPort", sys_alpc_accept_connect_port },
+    { "NtAlpcOpenSenderProcess", sys_alpc_open_sender_process },
+    { "NtAlpcImpersonateClientOfPort", sys_ok },
     { "NtMapViewOfSection", sys_map_view_of_section },
     { "NtUnmapViewOfSection", sys_ok },
     { "NtMakeTemporaryObject", sys_ok },
