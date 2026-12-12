@@ -93,6 +93,12 @@ int main(void)
     CHECK(hive_value_at(&h, alpha, 2, &v) != 0);
     CHECK(hive_open(&h, img, 16) != 0);
     if (failures) return 1;
+    if (getenv("HIVE_OUT")) {                       // also a fixture for nt-boot's tests: <dir>/config/SOFTWARE
+        FILE *f = fopen(getenv("HIVE_OUT"), "wb");
+
+        if (!f || fwrite(img, 1, 0x1000 + pos, f) != 0x1000 + pos) { fputs("hive_test: cannot write HIVE_OUT\n", stderr); return 1; }
+        fclose(f);
+    }
     puts("ok: hive reader");
     return 0;
 }

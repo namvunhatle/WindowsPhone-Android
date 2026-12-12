@@ -35,6 +35,8 @@ STUB(NtQueryEvent, 29)
 STUB(NtCreateDirectoryObject, 30)
 STUB(NtQueryVirtualMemory, 31)
 STUB(NtQuerySystemInformation, 32)
+STUB(NtOpenKey, 33)
+STUB(NtQueryValueKey, 34)
 
 // LdrInitializeThunk(context): the real one finishes with NtContinue(context).
 STUB(LdrInitializeThunk, 2)

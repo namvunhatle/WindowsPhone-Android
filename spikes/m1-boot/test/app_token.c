@@ -12,6 +12,8 @@ __declspec(dllimport) NTSTATUS NtQueryEvent(HANDLE h, unsigned cls, void *buf, u
 __declspec(dllimport) NTSTATUS NtCreateDirectoryObject(HANDLE *h, unsigned access, void *oa);
 __declspec(dllimport) NTSTATUS NtQueryVirtualMemory(HANDLE process, void *addr, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtQuerySystemInformation(unsigned cls, void *buf, unsigned length, unsigned *return_length);
+__declspec(dllimport) NTSTATUS NtOpenKey(HANDLE *h, unsigned access, void *oa);
+__declspec(dllimport) NTSTATUS NtQueryValueKey(HANDLE key, void *name, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtAdjustPrivilegesToken(HANDLE token, unsigned char disable_all, void *new_state, unsigned length,
                                                        void *previous, unsigned *return_length);
 
@@ -65,6 +67,20 @@ void app_main(void)
         unsigned tod[12];
 
         ok = ok && NtQuerySystemInformation(3, tod, sizeof tod, &retlen) == 0 && retlen == 48 && (tod[2] || tod[3]);
+    }
+
+    // the SOFTWARE hive (config/SOFTWARE next to the DLLs) is mounted at \Registry\Machine\Software
+    {
+        static const unsigned short path[] = { '\\','R','e','g','i','s','t','r','y','\\','M','a','c','h','i','n','e','\\','S','o','f','t','w','a','r','e','\\','A','l','p','h','a' };
+        static const unsigned short vname[] = { 'N', 'u', 'm' };
+        struct { unsigned short len, max; const unsigned short *buf; } us = { sizeof path, sizeof path, path };
+        struct { unsigned short len, max; const unsigned short *buf; } vn = { sizeof vname, sizeof vname, vname };
+        struct { unsigned len; HANDLE root; void *name; unsigned attr; void *sd, *qos; } oa = { 24, 0, &us, 0x40, 0, 0 };
+        HANDLE key = 0;
+        unsigned kv[4];
+
+        ok = ok && NtOpenKey(&key, 0x20019, &oa) == 0 && key != 0;
+        ok = ok && NtQueryValueKey(key, &vn, 2, kv, sizeof kv, &retlen) == 0 && kv[1] == 4 && kv[2] == 4 && kv[3] == 0x2a;
     }
 
     NtTerminateProcess((HANDLE)-1, ok ? 42 : 1);

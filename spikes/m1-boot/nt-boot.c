@@ -417,6 +417,7 @@ typedef struct {
     char target[192];   // symbolic link target; for a file the NT path it was opened with
     int signaled;
     uint32_t aux;       // key: offset in its hive
+    int hv;             // key: which hive (HV_SYSTEM, HV_SOFTWARE)
     int fd, is_dir;     // file: host descriptor (-1 for the virtual devices)
     uint64_t pos;       // file position
     char host[512];     // file: host path
@@ -721,40 +722,49 @@ static uint32_t sys_close(kernel *k)
 }
 
 // ---- registry ---------------------------------------------------------------------------------
-// Read-only view of the SYSTEM hive from <dir>/config/SYSTEM (extracted from the firmware), mounted at
-// \Registry\Machine\System with CurrentControlSet pointing at the control set named by Select\Current.
-// Keys created by the program live in the object table with no hive behind them (empty); writes are accepted and dropped.
+// Read-only view of the SYSTEM and SOFTWARE hives from <dir>/config/ (extracted from the firmware), mounted at
+// \Registry\Machine\System (CurrentControlSet pointing at the control set named by Select\Current) and
+// \Registry\Machine\Software. Keys created by the program live in the object table with no hive behind them (empty);
+// writes are accepted and dropped.
 
-static hive sys_hive;
-static int sys_hive_state; // 0 not tried, 1 loaded, -1 missing
+enum { HV_SYSTEM, HV_SOFTWARE, HV_COUNT };
+static const char *const hive_file[HV_COUNT] = { "SYSTEM", "SOFTWARE" };
+static const char *const hive_mount[HV_COUNT] = { "\\Registry\\Machine\\System", "\\Registry\\Machine\\Software" };
+static hive hives[HV_COUNT];
+static int hive_state[HV_COUNT]; // 0 not tried, 1 loaded, -1 missing
 
-static int reg_hive_ready(void)
+static int reg_hive_ready(int hv)
 {
     char path[512];
     size_t len;
     uint8_t *b;
 
-    if (sys_hive_state) return sys_hive_state > 0;
-    sys_hive_state = -1;
-    snprintf(path, sizeof path, "%s/config/SYSTEM", K.dir);
-    if (!(b = slurp(path, &len))) { fprintf(stderr, "nt-boot: warning: config/SYSTEM not found next to ntdll.dll, the registry is empty\n"); return 0; }
-    if (hive_open(&sys_hive, b, len)) { fprintf(stderr, "nt-boot: warning: config/SYSTEM is not a registry hive\n"); free(b); return 0; }
-    sys_hive_state = 1;
+    if (hive_state[hv]) return hive_state[hv] > 0;
+    hive_state[hv] = -1;
+    snprintf(path, sizeof path, "%s/config/%s", K.dir, hive_file[hv]);
+    if (!(b = slurp(path, &len))) { fprintf(stderr, "nt-boot: warning: config/%s not found next to ntdll.dll, that part of the registry is empty\n", hive_file[hv]); return 0; }
+    if (hive_open(&hives[hv], b, len)) { fprintf(stderr, "nt-boot: warning: config/%s is not a registry hive\n", hive_file[hv]); free(b); return 0; }
+    hive_state[hv] = 1;
     return 1;
 }
 
-// Offset of the key at `path` (absolute, \Registry\Machine\System\...) in the SYSTEM hive, 0 when it does not exist.
-static uint32_t reg_find(const char *path)
+// Offset of the key at `path` (absolute, under one of the mounts) in its hive, 0 when it does not exist; *hv is the hive.
+static uint32_t reg_find(const char *path, int *hv)
 {
-    static const char prefix[] = "\\Registry\\Machine\\System";
     char comp[256];
     uint32_t key;
     const char *p;
+    int h;
 
-    if (strncasecmp(path, prefix, sizeof prefix - 1) != 0 || (path[sizeof prefix - 1] && path[sizeof prefix - 1] != '\\')) return 0;
-    if (!reg_hive_ready()) return 0;
-    key = hive_root(&sys_hive);
-    for (p = path + sizeof prefix - 1; *p;) {
+    for (h = 0; h < HV_COUNT; h++) {
+        size_t ml = strlen(hive_mount[h]);
+
+        if (!strncasecmp(path, hive_mount[h], ml) && (!path[ml] || path[ml] == '\\')) break;
+    }
+    if (h == HV_COUNT || !reg_hive_ready(h)) return 0;
+    *hv = h;
+    key = hive_root(&hives[h]);
+    for (p = path + strlen(hive_mount[h]); *p;) {
         size_t n;
 
         while (*p == '\\') p++;
@@ -762,20 +772,20 @@ static uint32_t reg_find(const char *path)
         for (n = 0; p[n] && p[n] != '\\' && n + 1 < sizeof comp; n++) comp[n] = p[n];
         comp[n] = 0;
         p += n;
-        if (key == hive_root(&sys_hive) && !strcasecmp(comp, "CurrentControlSet")) {
+        if (h == HV_SYSTEM && key == hive_root(&hives[h]) && !strcasecmp(comp, "CurrentControlSet")) {
             hive_value v;
-            uint32_t sel = hive_find_subkey(&sys_hive, key, "Select"), cur = 1;
+            uint32_t sel = hive_find_subkey(&hives[h], key, "Select"), cur = 1;
 
-            if (sel && hive_find_value(&sys_hive, sel, "Current", &v) == 0 && v.data && v.len == 4)
+            if (sel && hive_find_value(&hives[h], sel, "Current", &v) == 0 && v.data && v.len == 4)
                 cur = (uint32_t)v.data[0] | (uint32_t)v.data[1] << 8 | (uint32_t)v.data[2] << 16 | (uint32_t)v.data[3] << 24;
             snprintf(comp, sizeof comp, "ControlSet%03u", cur);
         }
-        if (!(key = hive_find_subkey(&sys_hive, key, comp))) return 0;
+        if (!(key = hive_find_subkey(&hives[h], key, comp))) return 0;
     }
     return key;
 }
 
-static uint32_t reg_object(const char *path, uint32_t key, int *created)
+static uint32_t reg_object(const char *path, uint32_t key, int hv, int *created)
 {
     int o = ob_find(path);
 
@@ -783,6 +793,7 @@ static uint32_t reg_object(const char *path, uint32_t key, int *created)
     if (o >= 0) return objs[o].type == OB_KEY ? (uint32_t)o + 1 : 0;
     if ((o = ob_add(OB_KEY, path, NULL)) < 0) return 0;
     objs[o].aux = key;
+    objs[o].hv = hv;
     *created = 1;
     return (uint32_t)o + 1;
 }
@@ -844,7 +855,7 @@ static int key_hive_values(const object *o)
 {
     hive_key_info info = {0};
 
-    if (o->aux && reg_hive_ready() && hive_key_info_get(&sys_hive, o->aux, &info) == 0) return (int)info.values;
+    if (o->aux && reg_hive_ready(o->hv) && hive_key_info_get(&hives[o->hv], o->aux, &info) == 0) return (int)info.values;
     return 0;
 }
 
@@ -855,14 +866,14 @@ static int key_value_at(const object *o, uint32_t index, hive_value *out)
     hive_value tmp;
 
     if ((int)index < nh) {
-        if (hive_value_at(&sys_hive, o->aux, index, out) != 0) return -1;
+        if (hive_value_at(&hives[o->hv], o->aux, index, out) != 0) return -1;
         for (int i = 0; i < o->nov; i++)       // a value written by the program shadows the hive's
             if (!strcasecmp(o->ov[i].name, out->name)) { *out = ov_as_value(&o->ov[i]); break; }
         return 0;
     }
     index -= (uint32_t)nh;
     for (int i = 0; i < o->nov; i++) {
-        if (nh && o->aux && hive_find_value(&sys_hive, o->aux, o->ov[i].name, &tmp) == 0) continue;
+        if (nh && o->aux && hive_find_value(&hives[o->hv], o->aux, o->ov[i].name, &tmp) == 0) continue;
         if (index-- == 0) { *out = ov_as_value(&o->ov[i]); return 0; }
     }
     return -1;
@@ -873,7 +884,7 @@ static int key_find_value(const object *o, const char *name, hive_value *out)
     ovval *v = ov_find((object *)o, name);
 
     if (v) { *out = ov_as_value(v); return 0; }
-    return o->aux && reg_hive_ready() && hive_find_value(&sys_hive, o->aux, name, out) == 0 ? 0 : -1;
+    return o->aux && reg_hive_ready(o->hv) && hive_find_value(&hives[o->hv], o->aux, name, out) == 0 ? 0 : -1;
 }
 
 // Keys created in memory (no hive behind them) directly below `parent`.
@@ -904,17 +915,17 @@ static uint32_t sys_open_key(kernel *k)
 {
     char path[384];
     uint32_t st = oa_path(arg(2), path, sizeof path), key, o;
-    int created;
+    int created, hv = 0;
 
     (void)k;
     if (st) return st;
-    key = reg_find(path);
+    key = reg_find(path, &hv);
     if (!key && ob_find(path) < 0) {
         if (K.trace || strncasecmp(path, "\\Registry\\Machine\\System", 24) != 0)
             fprintf(stderr, "nt-boot: NtOpenKey \"%s\" (not found)\n", path);
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    o = reg_object(path, key, &created);
+    o = reg_object(path, key, hv, &created);
     return o ? put_handle(arg(0), (int)o - 1) : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
@@ -923,12 +934,12 @@ static uint32_t sys_create_key(kernel *k)
 {
     char path[384];
     uint32_t st = oa_path(arg(2), path, sizeof path), key, o, disp = 1;
-    int created;
+    int created, hv = 0;
 
     (void)k;
     if (st) return st;
-    key = reg_find(path);
-    o = reg_object(path, key, &created);
+    key = reg_find(path, &hv);
+    o = reg_object(path, key, hv, &created);
     if (!o) return 0xC000009Au;
     if (key || !created) disp = 2; // REG_OPENED_EXISTING_KEY
     else fprintf(stderr, "nt-boot: NtCreateKey \"%s\" (new, empty)\n", path);
@@ -1042,7 +1053,7 @@ static uint32_t sys_enumerate_value_key(kernel *k)
 }
 
 // KEY_BASIC_INFORMATION / KEY_NODE_INFORMATION for the key at `key`, named `name`.
-static uint32_t reg_key_node(uint32_t key, const char *name, uint32_t cls, uint32_t out, uint32_t len, uint32_t ret)
+static uint32_t reg_key_node(int hv, uint32_t key, const char *name, uint32_t cls, uint32_t out, uint32_t len, uint32_t ret)
 {
     uint8_t buf[600] = {0};
     hive_key_info info = {0};
@@ -1050,7 +1061,7 @@ static uint32_t reg_key_node(uint32_t key, const char *name, uint32_t cls, uint3
 
     if (nlen > 512) nlen = 512;
     if (cls != 0 && cls != 1) { fprintf(stderr, "nt-boot: registry key information class %u not handled\n", cls); return STATUS_INVALID_INFO_CLASS; }
-    if (key) hive_key_info_get(&sys_hive, key, &info);
+    if (key) hive_key_info_get(&hives[hv], key, &info);
     p32(buf, (uint32_t)info.last_write); p32(buf + 4, (uint32_t)(info.last_write >> 32));
     if (cls == 0) p32(buf + 12, nlen);
     else p32(buf + 20, nlen);
@@ -1071,12 +1082,12 @@ static uint32_t sys_enumerate_key(kernel *k)
     (void)k;
     if (!o) return STATUS_INVALID_HANDLE;
 
-    if (o->aux && reg_hive_ready() && hive_key_info_get(&sys_hive, o->aux, &info) == 0) nh = info.subkeys;
-    if (arg(1) < nh && (sub = hive_subkey(&sys_hive, o->aux, arg(1)))) {
-        hive_key_name(&sys_hive, sub, name, sizeof name);
-        return reg_key_node(sub, name, arg(2), arg(3), arg(4), arg(5));
+    if (o->aux && reg_hive_ready(o->hv) && hive_key_info_get(&hives[o->hv], o->aux, &info) == 0) nh = info.subkeys;
+    if (arg(1) < nh && (sub = hive_subkey(&hives[o->hv], o->aux, arg(1)))) {
+        hive_key_name(&hives[o->hv], sub, name, sizeof name);
+        return reg_key_node(o->hv, sub, name, arg(2), arg(3), arg(4), arg(5));
     }
-    if (arg(1) >= nh && key_overlay_child(o, arg(1) - nh, name, sizeof name) == 0) return reg_key_node(0, name, arg(2), arg(3), arg(4), arg(5));
+    if (arg(1) >= nh && key_overlay_child(o, arg(1) - nh, name, sizeof name) == 0) return reg_key_node(0, 0, name, arg(2), arg(3), arg(4), arg(5));
     return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
 }
 
@@ -1091,18 +1102,18 @@ static uint32_t sys_query_key(kernel *k)
     if (cls == 0 || cls == 1) {
         const char *last = strrchr(o->name, '\\');
 
-        return reg_key_node(o->aux, last ? last + 1 : o->name, cls, arg(2), arg(3), arg(4));
+        return reg_key_node(o->hv, o->aux, last ? last + 1 : o->name, cls, arg(2), arg(3), arg(4));
     }
     if (cls == 2) { // KeyFullInformation
         uint8_t buf[48] = {0};
         hive_key_info info = {0};
 
-        if (o->aux && reg_hive_ready()) hive_key_info_get(&sys_hive, o->aux, &info);
+        if (o->aux && reg_hive_ready(o->hv)) hive_key_info_get(&hives[o->hv], o->aux, &info);
         info.subkeys += key_overlay_children(o);
         for (int i = 0; i < o->nov; i++) {
             uint32_t nl = (uint32_t)strlen(o->ov[i].name) * 2;
 
-            info.values += !(o->aux && reg_hive_ready() && hive_find_value(&sys_hive, o->aux, o->ov[i].name, &(hive_value){0}) == 0);
+            info.values += !(o->aux && reg_hive_ready(o->hv) && hive_find_value(&hives[o->hv], o->aux, o->ov[i].name, &(hive_value){0}) == 0);
             if (nl > info.max_value_name) info.max_value_name = nl;
             if (o->ov[i].len > info.max_value_data) info.max_value_data = o->ov[i].len;
         }
