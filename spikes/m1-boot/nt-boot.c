@@ -11,7 +11,7 @@
 //   instructions in that instruction-count range (pc, encoding, r0-r5), and with -w also dumps 48 bytes at addr
 //
 // Exit codes: the NtTerminateProcess status & 0xff; 124 instruction limit; 125 unimplemented system
-// call; 126 loader error, fault or unsupported instruction.
+// call; 126 loader error, fault or unsupported instruction; 127 every thread is blocked for good.
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -25,6 +25,8 @@
 
 #include "hive.h"
 #include "hostfs.h"
+#include "ioq.h"
+#include "ntime.h"
 #include "pe.h"
 #include "thumb.h"
 
@@ -73,6 +75,7 @@ struct kernel {
     uint64_t itrace_from, itrace_to;  // -i from,to: trace instructions in that count range
     uint32_t watch;     // -w addr: report every change of the 32-bit word there
     uint32_t full_status;
+    uint32_t ntdll_base, rtl_start, ldr_init;   // for starting new threads
     struct { uint32_t num, a[4], result, lr; } ring[48];
     unsigned ring_n;
 };
@@ -340,7 +343,7 @@ static void dump_ring(void)
 // A small object namespace: directories, events, symbolic links and ports, found by full path
 // (case-insensitive), and a handle table pointing into it. Files, sections and registry keys come later.
 
-enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_OTHER };
+enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_OTHER };
 #define MAX_OBJECTS 512
 #define MAX_HANDLES 1024
 #define HANDLE_BASE 0x100u
@@ -360,8 +363,12 @@ typedef struct {
     int image;          // section: created from an executable image (SEC_IMAGE)
     ovval *ov;          // key: values added or replaced in memory, on top of the hive
     int nov;
+    int auto_reset;     // event: synchronization event (releases one waiter and resets)
+    ioq *q;             // completion port: queued packets
+    int fac;            // worker factory: index in facs[]
 } object;
 
+static void wake_check(void);   // threads section: something was signaled
 static object objs[MAX_OBJECTS];
 static int nobjs;
 static int handle_obj[MAX_HANDLES]; // object index + 1, 0 = free; handle value = HANDLE_BASE + 4 * slot
@@ -507,7 +514,7 @@ static uint32_t sys_create_event(kernel *k)
     object *o = h ? ob_from_handle(h) : NULL;
 
     (void)k;
-    if (o && st == STATUS_SUCCESS) o->signaled = arg(4) != 0; // InitialState; the type (notification or synchronization) is not modelled yet
+    if (o && st == STATUS_SUCCESS) { o->auto_reset = arg(3) == 1; o->signaled = arg(4) != 0; } // EventType 1 = synchronization, then InitialState
     return st;
 }
 // NtCreateDirectoryObject(handle *, access, OBJECT_ATTRIBUTES *): an existing name is a collision, as in the kernel.
@@ -552,6 +559,7 @@ static uint32_t event_state(unsigned set)
     if (o->type != OB_EVENT) return 0xC0000024u;
     if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), (uint32_t)o->signaled);
     o->signaled = (int)set;
+    if (set) wake_check();
     return STATUS_SUCCESS;
 }
 static uint32_t sys_set_event(kernel *k) { (void)k; return event_state(1); }
@@ -1318,6 +1326,11 @@ static const char *ob_type_name(int type)
     case OB_PORT: return "ALPC Port";
     case OB_FILE: return "File";
     case OB_SECTION: return "Section";
+    case OB_MUTANT: return "Mutant";
+    case OB_SEMAPHORE: return "Semaphore";
+    case OB_THREAD: return "Thread";
+    case OB_IOPORT: return "IoCompletion";
+    case OB_FACTORY: return "TpWorkerFactory";
     default: return "Object";
     }
 }
@@ -1709,6 +1722,696 @@ static uint32_t sys_hard_error(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// ---- threads, waits and completion ports --------------------------------------------------------
+// A cooperative scheduler on one host thread: every guest thread has its own thumb_cpu, and the running one keeps
+// going until it blocks (wait, sleep, empty completion port), dies or yields. Then the next ready thread is loaded
+// into K.cpu. A blocked thread is woken by whoever satisfies its wait; that writes the wait result into the thread's
+// saved r0. There is no preemption: a thread that spins on a flag another thread must set never gives way.
+// Time is virtual when every thread sleeps: the clock jumps to the first deadline instead of waiting.
+
+#define SVC_BLOCKED 0xfffffffdu     // result marker: the calling thread blocked, its r0 is written by whoever wakes it
+#define STATUS_ALERTED 0x101u
+#define STATUS_TIMEOUT 0x102u
+#define MAX_THREADS 64
+#define MAX_WAIT 16
+#define MAX_FACTORIES 16
+#define MAX_WORKERS 8
+
+enum { TS_FREE, TS_READY, TS_RUNNING, TS_BLOCKED, TS_SUSPENDED, TS_DEAD };
+enum { WK_NONE, WK_ALERT, WK_OBJECTS, WK_PORT, WK_FACTORY, WK_SLEEP };
+
+typedef struct {
+    int state, wait;            // TS_*, WK_*
+    uint32_t tid, teb;
+    thumb_cpu cpu;              // registers while the thread is not running
+    int alerted;                // NtAlertThreadByThreadId arrived before the wait
+    uint64_t deadline;          // virtual ns, NT_FOREVER = none
+    int nwait, wait_obj[MAX_WAIT], wait_all;
+    int port;                   // WK_PORT, WK_FACTORY: the completion port object
+    uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*
+    int obj;                    // the thread's own object
+    int fac, fresh;             // worker thread of this factory; has not asked for work yet
+    uint32_t exit_status;
+} thread;
+
+typedef struct { int obj, port; uint32_t start, param, max; unsigned credits; } factory;   // credits: releases no worker has taken yet
+
+static thread thr[MAX_THREADS];
+static factory facs[MAX_FACTORIES];
+static int nfacs, cur;
+static uint64_t skew_ns;
+static uint32_t next_tid = 0x108;
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + skew_ns;
+}
+
+// The deadline of a PLARGE_INTEGER timeout argument (NULL = forever).
+static uint64_t deadline_from(uint32_t ptr)
+{
+    struct timespec ts;
+    int64_t v;
+
+    if (!ptr || !in_guest(ptr, 8)) return NT_FOREVER;
+    v = (int64_t)((uint64_t)rd32(ptr) | (uint64_t)rd32(ptr + 4) << 32);
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return nt_deadline_ns(1, v, now_ns(), nt_from_unix_ns((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + skew_ns));
+}
+
+static int thread_of_tid(uint32_t tid)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state != TS_FREE && thr[i].tid == tid) return i;
+    return -1;
+}
+
+// A thread handle; 0 and the pseudo handle -2 mean the calling thread.
+static int thread_of_handle(uint32_t h)
+{
+    object *o;
+
+    if (h == 0 || h == 0xfffffffeu) return cur;
+    o = ob_from_handle(h);
+    return o && o->type == OB_THREAD ? (int)o->aux : -1;
+}
+
+static int live_threads(void)
+{
+    int n = 0;
+
+    for (int i = 0; i < MAX_THREADS; i++) n += thr[i].state != TS_FREE && thr[i].state != TS_DEAD;
+    return n;
+}
+
+static void wake(int i, uint32_t status)
+{
+    thr[i].state = TS_READY;
+    thr[i].wait = WK_NONE;
+    thr[i].deadline = NT_FOREVER;
+    thr[i].cpu.r[0] = status;
+}
+
+static void threads_init(void)
+{
+    thr[0].state = TS_RUNNING;
+    thr[0].tid = 0x104;
+    thr[0].teb = TEB;
+    thr[0].deadline = NT_FOREVER;
+    thr[0].fac = -1;
+    thr[0].obj = ob_add(OB_THREAD, "", NULL);
+    objs[thr[0].obj].aux = 0;
+}
+
+// -- waitable objects --
+
+static int obj_waitable(const object *o)
+{
+    return o->type == OB_EVENT || o->type == OB_THREAD || o->type == OB_MUTANT || o->type == OB_SEMAPHORE;
+}
+
+static int obj_ready(const object *o, int t)
+{
+    switch (o->type) {
+    case OB_EVENT: case OB_THREAD: return o->signaled;
+    case OB_MUTANT: return o->aux == 0 || o->aux == (uint32_t)t + 1;   // aux: owner thread + 1
+    case OB_SEMAPHORE: return o->aux > 0;                               // aux: count, size: maximum
+    default: return 0;
+    }
+}
+
+static void obj_take(object *o, int t)
+{
+    if (o->type == OB_EVENT && o->auto_reset) o->signaled = 0;
+    else if (o->type == OB_MUTANT) { o->aux = (uint32_t)t + 1; o->pos++; }
+    else if (o->type == OB_SEMAPHORE) o->aux--;
+}
+
+// Satisfy the wait of thread t on objects ob[0..n) if possible: takes them and returns the wait result, else -1.
+static int try_wait(int t, const int *ob, int n, int all)
+{
+    if (all) {
+        for (int i = 0; i < n; i++) if (!obj_ready(&objs[ob[i]], t)) return -1;
+        for (int i = 0; i < n; i++) obj_take(&objs[ob[i]], t);
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+        if (obj_ready(&objs[ob[i]], t)) { obj_take(&objs[ob[i]], t); return i; }
+    return -1;
+}
+
+// Something was signaled: let the blocked waiters have it.
+static void wake_check(void)
+{
+    for (int t = 0; t < MAX_THREADS; t++) {
+        int r;
+
+        if (thr[t].state != TS_BLOCKED || thr[t].wait != WK_OBJECTS) continue;
+        if ((r = try_wait(t, thr[t].wait_obj, thr[t].nwait, thr[t].wait_all)) >= 0) wake(t, (uint32_t)r);
+    }
+}
+
+static uint32_t do_wait(const int *ob, int n, int all, uint32_t timeout_ptr)
+{
+    thread *t = &thr[cur];
+    int r;
+
+    if (n < 1 || n > MAX_WAIT) return 0xC000000Du;                       // STATUS_INVALID_PARAMETER
+    for (int i = 0; i < n; i++) if (!obj_waitable(&objs[ob[i]])) return 0xC0000024u;
+    if ((r = try_wait(cur, ob, n, all)) >= 0) return (uint32_t)r;
+    t->deadline = deadline_from(timeout_ptr);
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; return STATUS_TIMEOUT; }
+    t->state = TS_BLOCKED;
+    t->wait = WK_OBJECTS;
+    t->nwait = n;
+    t->wait_all = all;
+    memcpy(t->wait_obj, ob, (size_t)n * sizeof *ob);
+    return SVC_BLOCKED;
+}
+
+// NtWaitForSingleObject(handle, alertable, timeout *)
+static uint32_t sys_wait_for_single_object(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    int ix;
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    ix = (int)(o - objs);
+    return do_wait(&ix, 1, 0, arg(2));
+}
+
+// NtWaitForMultipleObjects(count, handles *, wait type (0 all, 1 any), alertable, timeout *)
+static uint32_t sys_wait_for_multiple_objects(kernel *k)
+{
+    int ix[MAX_WAIT];
+    uint32_t n = arg(0), hp = arg(1);
+
+    (void)k;
+    if (n < 1 || n > MAX_WAIT) return 0xC000000Du;
+    if (!in_guest(hp, 4 * n)) return STATUS_ACCESS_VIOLATION;
+    for (uint32_t i = 0; i < n; i++) {
+        object *o = ob_from_handle(rd32(hp + 4 * i));
+
+        if (!o) return STATUS_INVALID_HANDLE;
+        ix[i] = (int)(o - objs);
+    }
+    return do_wait(ix, (int)n, arg(2) == 0, arg(4));
+}
+
+// NtDelayExecution(alertable, timeout *)
+static uint32_t sys_delay_execution(kernel *k)
+{
+    thread *t = &thr[cur];
+
+    (void)k;
+    t->deadline = deadline_from(arg(1));
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; t->state = TS_READY; return STATUS_SUCCESS; }   // a zero sleep yields
+    t->state = TS_BLOCKED;
+    t->wait = WK_SLEEP;
+    return SVC_BLOCKED;
+}
+
+static uint32_t sys_yield_execution(kernel *k)
+{
+    (void)k;
+    thr[cur].state = TS_READY;
+    return STATUS_SUCCESS;
+}
+
+// NtWaitForAlertByThreadId(address, timeout *) and NtAlertThreadByThreadId(thread id): the base of ntdll's condition
+// variables, SRW locks and WaitOnAddress. An alert that comes first is remembered.
+static uint32_t sys_wait_for_alert_by_thread_id(kernel *k)
+{
+    thread *t = &thr[cur];
+
+    (void)k;
+    if (t->alerted) { t->alerted = 0; return STATUS_ALERTED; }
+    t->deadline = deadline_from(arg(1));
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; return STATUS_TIMEOUT; }
+    t->state = TS_BLOCKED;
+    t->wait = WK_ALERT;
+    return SVC_BLOCKED;
+}
+
+static uint32_t sys_alert_thread_by_thread_id(kernel *k)
+{
+    int i = thread_of_tid(arg(0));
+
+    (void)k;
+    if (i < 0 || thr[i].state == TS_DEAD) return 0xC000000Bu;            // STATUS_INVALID_CID
+    if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_ALERT) wake(i, STATUS_ALERTED);
+    else thr[i].alerted = 1;
+    return STATUS_SUCCESS;
+}
+
+// -- events, mutants, semaphores --
+
+// The object a create call just made (its handle is in *arg(0)), when `st` says it did.
+static object *created_object(uint32_t st)
+{
+    uint32_t h = in_guest(arg(0), 4) ? rd32(arg(0)) : 0;
+
+    return (st == STATUS_SUCCESS || st == 0x40000000u) && h ? ob_from_handle(h) : NULL;
+}
+
+// NtCreateMutant(handle *, access, OBJECT_ATTRIBUTES *, initial owner)
+static uint32_t sys_create_mutant(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_MUTANT, "NtCreateMutant");
+    object *o = created_object(st);
+
+    (void)k;
+    if (o && st == STATUS_SUCCESS && arg(3)) { o->aux = (uint32_t)cur + 1; o->pos = 1; }
+    return st;
+}
+
+// NtReleaseMutant(handle, previous count *)
+static uint32_t sys_release_mutant(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_MUTANT) return STATUS_INVALID_HANDLE;
+    if (o->aux != (uint32_t)cur + 1) return 0xC0000046u;                 // STATUS_MUTANT_NOT_OWNED
+    if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), (uint32_t)o->pos);
+    if (--o->pos == 0) { o->aux = 0; wake_check(); }
+    return STATUS_SUCCESS;
+}
+
+// NtCreateSemaphore(handle *, access, OBJECT_ATTRIBUTES *, initial count, maximum count)
+static uint32_t sys_create_semaphore(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_SEMAPHORE, "NtCreateSemaphore");
+    object *o = created_object(st);
+
+    (void)k;
+    if (o && st == STATUS_SUCCESS) { o->aux = arg(3); o->size = arg(4); }
+    return st;
+}
+
+// NtReleaseSemaphore(handle, release count, previous count *)
+static uint32_t sys_release_semaphore(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_SEMAPHORE) return STATUS_INVALID_HANDLE;
+    if ((uint64_t)o->aux + arg(1) > o->size) return 0xC0000047u;         // STATUS_SEMAPHORE_LIMIT_EXCEEDED
+    if (arg(2) && in_guest(arg(2), 4)) wr32(arg(2), o->aux);
+    o->aux += arg(1);
+    wake_check();
+    return STATUS_SUCCESS;
+}
+
+static uint32_t sys_open_mutant(kernel *k) { (void)k; return ob_open(2, OB_MUTANT, "NtOpenMutant"); }
+static uint32_t sys_open_semaphore(kernel *k) { (void)k; return ob_open(2, OB_SEMAPHORE, "NtOpenSemaphore"); }
+
+// -- threads --
+
+// A new thread starts the way the kernel starts one: in LdrInitializeThunk with a CONTEXT whose pc is
+// RtlUserThreadStart(start, param); the loader does its per-thread work and then NtContinues into it.
+static int thread_create(uint32_t start, uint32_t param, uint32_t stack_size, int suspended, int fac)
+{
+    uint32_t stack, teb, ctx;
+    thread *t;
+    int i, obj;
+
+    for (i = 0; i < MAX_THREADS && thr[i].state != TS_FREE; i++) ;
+    if (i == MAX_THREADS) return -1;
+    if (stack_size < 0x10000 || stack_size > 0x400000) stack_size = 0x100000;
+    stack = guest_alloc(stack_size);
+    teb = guest_alloc(0x1000);
+    ctx = guest_alloc(0x1000);
+    if (!stack || !teb || !ctx) return -1;
+    if ((obj = ob_add(OB_THREAD, "", NULL)) < 0) return -1;
+    t = &thr[i];
+    memset(t, 0, sizeof *t);
+    t->tid = next_tid;
+    next_tid += 4;
+    t->teb = teb;
+    t->obj = obj;
+    t->fac = fac;
+    t->fresh = fac >= 0;
+    t->deadline = NT_FOREVER;
+    objs[obj].aux = (uint32_t)i;
+
+    wr32(teb + 0x04, stack + stack_size);                                // NtTib.StackBase
+    wr32(teb + 0x08, stack);                                             // NtTib.StackLimit
+    wr32(teb + 0x18, teb);                                               // NtTib.Self
+    wr32(teb + 0x20, 0x100);                                             // ClientId.UniqueProcess
+    wr32(teb + 0x24, t->tid);                                            // ClientId.UniqueThread
+    wr32(teb + 0x30, PEB);                                               // ProcessEnvironmentBlock
+    wr32(ctx + 0x04, start);                                             // r0
+    wr32(ctx + 0x08, param);                                             // r1
+    wr32(ctx + 0x38, stack + stack_size - 0x20);                         // sp
+    wr32(ctx + 0x40, K.rtl_start);                                       // pc
+    wr32(ctx + 0x44, 0x01000000);                                        // cpsr: Thumb
+
+    t->cpu.mem = K.cpu.mem;
+    t->cpu.mem_size = K.cpu.mem_size;
+    t->cpu.r[0] = ctx;
+    t->cpu.r[1] = K.ntdll_base;
+    t->cpu.r[13] = stack + stack_size - 0x40;
+    t->cpu.r[14] = RETURN_TRAP | 1;
+    t->cpu.r[15] = K.ldr_init & ~1u;
+    t->cpu.tpidrurw = teb;
+    t->cpu.tpidruro = teb;
+    t->state = suspended ? TS_SUSPENDED : TS_READY;
+    return i;
+}
+
+// NtCreateThreadEx(handle *, access, OBJECT_ATTRIBUTES *, process, start, argument, flags, zero bits, stack size,
+// maximum stack size, PS_ATTRIBUTE_LIST *). The attribute list may ask for the ClientId (3) and the TEB address (1).
+static uint32_t sys_create_thread_ex(kernel *k)
+{
+    uint32_t st, alist = arg(10), stack = arg(9) ? arg(9) : arg(8);
+    int i;
+
+    (void)k;
+    if (!in_guest(arg(0), 4)) return STATUS_ACCESS_VIOLATION;
+    if ((i = thread_create(arg(4), arg(5), stack, (arg(6) & 1) != 0, -1)) < 0) return 0xC000009Au;
+    if ((st = put_handle(arg(0), thr[i].obj))) return st;
+    if (alist && in_guest(alist, 4)) {
+        uint32_t total = rd32(alist);
+
+        for (uint32_t off = 4; off + 16 <= total && in_guest(alist + off, 16); off += 16) {
+            uint32_t attr = rd32(alist + off) & 0xffff, value = rd32(alist + off + 8), retlen = rd32(alist + off + 12);
+
+            if (attr == 3 && in_guest(value, 8)) { wr32(value, 0x100); wr32(value + 4, thr[i].tid); if (retlen && in_guest(retlen, 4)) wr32(retlen, 8); }
+            else if (attr == 1 && in_guest(value, 4)) { wr32(value, thr[i].teb); if (retlen && in_guest(retlen, 4)) wr32(retlen, 4); }
+        }
+    }
+    fprintf(stderr, "nt-boot: thread %#x created, start %#x(%#x)%s\n", thr[i].tid, arg(4), arg(5), (arg(6) & 1) ? " suspended" : "");
+    return STATUS_SUCCESS;
+}
+
+// NtResumeThread(handle, previous suspend count *)
+static uint32_t sys_resume_thread(kernel *k)
+{
+    int i = thread_of_handle(arg(0));
+
+    (void)k;
+    if (i < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), thr[i].state == TS_SUSPENDED);
+    if (thr[i].state == TS_SUSPENDED) thr[i].state = TS_READY;
+    return STATUS_SUCCESS;
+}
+
+static void thread_die(int i, uint32_t status)
+{
+    thr[i].state = TS_DEAD;
+    thr[i].wait = WK_NONE;
+    thr[i].exit_status = status;
+    objs[thr[i].obj].signaled = 1;
+    if (!live_threads()) {                // the last thread ends the process
+        K.full_status = status;
+        K.status = (int)(status & 0xff);
+        K.exited = 1;
+        return;
+    }
+    wake_check();
+}
+
+// NtTerminateThread(handle, status)
+static uint32_t sys_terminate_thread(kernel *k)
+{
+    int i = thread_of_handle(arg(0));
+
+    (void)k;
+    if (i < 0) return STATUS_INVALID_HANDLE;
+    thread_die(i, arg(1));
+    return i == cur ? SVC_BLOCKED : STATUS_SUCCESS;
+}
+
+// NtQueryInformationThread(handle, class, buffer, length, return length *): only ThreadBasicInformation so far.
+static uint32_t sys_query_information_thread(kernel *k)
+{
+    int i = thread_of_handle(arg(0));
+    uint32_t buf = arg(2);
+
+    (void)k;
+    if (i < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
+    if (arg(3) < 0x1c) return 0xC0000004u;                               // STATUS_INFO_LENGTH_MISMATCH
+    if (!in_guest(buf, 0x1c)) return STATUS_ACCESS_VIOLATION;
+    wr32(buf + 0x00, thr[i].state == TS_DEAD ? thr[i].exit_status : 0x103);   // ExitStatus, STILL_ACTIVE
+    wr32(buf + 0x04, thr[i].teb);                                        // TebBaseAddress
+    wr32(buf + 0x08, 0x100);                                             // ClientId.UniqueProcess
+    wr32(buf + 0x0c, thr[i].tid);                                        // ClientId.UniqueThread
+    wr32(buf + 0x10, 1);                                                 // AffinityMask
+    wr32(buf + 0x14, 8);                                                 // Priority
+    wr32(buf + 0x18, 8);                                                 // BasePriority
+    if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 0x1c);
+    return STATUS_SUCCESS;
+}
+
+// -- I/O completion ports and worker factories --
+// A completion port is a FIFO of packets. A worker factory is bound to a port and starts its worker threads at
+// StartRoutine(StartParameter) when packets wait and no worker is idle; workers take packets with
+// NtWaitForWorkViaWorkerFactory. Threads on a plain port take them with NtRemoveIoCompletion.
+
+static int fac_count(int fi, int state, int fresh_only)
+{
+    int n = 0;
+
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].fac == fi && thr[i].state != TS_FREE && thr[i].state != TS_DEAD && (state < 0 || thr[i].state == state) && (!fresh_only || thr[i].fresh)) n++;
+    return n;
+}
+
+static void factory_spawn(int fi)
+{
+    factory *f = &facs[fi];
+    unsigned cap = f->max && f->max < MAX_WORKERS ? f->max : MAX_WORKERS;
+
+    if ((unsigned)fac_count(fi, -1, 0) >= cap) return;
+    if (fac_count(fi, TS_BLOCKED, 0) || fac_count(fi, -1, 1)) return;   // an idle or not yet started worker will take it
+    if (thread_create(f->start, f->param, 0, 0, fi) >= 0)
+        fprintf(stderr, "nt-boot: worker factory %d starts worker thread %#x at %#x(%#x)\n", fi, next_tid - 4, f->start, f->param);
+}
+
+// What NtWaitForWorkViaWorkerFactory reports besides the packets: how many, and the deferred work (always none).
+static void worker_result(uint32_t returned, uint32_t deferred, uint32_t count)
+{
+    if (returned && in_guest(returned, 4)) wr32(returned, count);
+    if (deferred && in_guest(deferred, 16)) memset(K.cpu.mem + deferred, 0, 16);
+}
+
+static void fill_packet(const thread *t, const ioq_packet *pk)
+{
+    if (t->wait == WK_PORT) {
+        if (t->out[0] && in_guest(t->out[0], 4)) wr32(t->out[0], pk->key);
+        if (t->out[1] && in_guest(t->out[1], 4)) wr32(t->out[1], pk->apc);
+        if (t->out[2] && in_guest(t->out[2], 8)) { wr32(t->out[2], pk->status); wr32(t->out[2] + 4, pk->info); }
+    } else {                                   // worker: FILE_IO_COMPLETION_INFORMATION, packets returned, no deferred work
+        if (in_guest(t->out[0], 16)) { wr32(t->out[0], pk->key); wr32(t->out[0] + 4, pk->apc); wr32(t->out[0] + 8, pk->status); wr32(t->out[0] + 12, pk->info); }
+        worker_result(t->out[1], t->out[2], 1);
+    }
+}
+
+// Hand queued packets to the threads waiting on port object `po`; start a worker if some are left over.
+static void port_pump(int po)
+{
+    object *p = &objs[po];
+
+    while (p->q && ioq_count(p->q)) {
+        ioq_packet pk;
+        int i;
+
+        for (i = 0; i < MAX_THREADS; i++)
+            if (thr[i].state == TS_BLOCKED && thr[i].port == po && (thr[i].wait == WK_PORT || thr[i].wait == WK_FACTORY)) break;
+        if (i == MAX_THREADS) break;
+        ioq_pop(p->q, &pk);
+        fill_packet(&thr[i], &pk);
+        wake(i, STATUS_SUCCESS);
+    }
+    for (int fi = 0; fi < nfacs; fi++)
+        if (facs[fi].port == po && p->q && ioq_count(p->q)) factory_spawn(fi);
+}
+
+static object *port_from_handle(uint32_t h)
+{
+    object *o = ob_from_handle(h);
+
+    return o && o->type == OB_IOPORT && o->q ? o : NULL;
+}
+
+// NtCreateIoCompletion(handle *, access, OBJECT_ATTRIBUTES *, concurrent thread count)
+static uint32_t sys_create_io_completion(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_IOPORT, "NtCreateIoCompletion");
+    object *o = created_object(st);
+
+    (void)k;
+    if (o && !o->q) {
+        if (!(o->q = malloc(sizeof *o->q))) return 0xC000009Au;
+        ioq_init(o->q);
+    }
+    return st;
+}
+
+// NtSetIoCompletion(port, key context, apc context, io status, io status information)
+static uint32_t sys_set_io_completion(kernel *k)
+{
+    object *p = port_from_handle(arg(0));
+    ioq_packet pk = { arg(1), arg(2), arg(3), arg(4) };
+
+    (void)k;
+    if (!p) return STATUS_INVALID_HANDLE;
+    if (ioq_push(p->q, pk)) return 0xC000009Au;
+    port_pump((int)(p - objs));
+    return STATUS_SUCCESS;
+}
+
+// Take a packet now or block until one comes: the common part of NtRemoveIoCompletion and the worker wait.
+static uint32_t take_packet(object *p, int kind, uint32_t o0, uint32_t o1, uint32_t o2, uint32_t timeout_ptr)
+{
+    thread *t = &thr[cur];
+    ioq_packet pk;
+
+    t->wait = kind;
+    t->out[0] = o0; t->out[1] = o1; t->out[2] = o2;
+    if (ioq_pop(p->q, &pk) == 0) { fill_packet(t, &pk); t->wait = WK_NONE; return STATUS_SUCCESS; }
+    t->deadline = deadline_from(timeout_ptr);
+    if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; t->wait = WK_NONE; return STATUS_TIMEOUT; }
+    t->state = TS_BLOCKED;
+    t->port = (int)(p - objs);
+    return SVC_BLOCKED;
+}
+
+// NtRemoveIoCompletion(port, key context *, apc context *, io status block *, timeout *)
+static uint32_t sys_remove_io_completion(kernel *k)
+{
+    object *p = port_from_handle(arg(0));
+
+    (void)k;
+    if (!p) return STATUS_INVALID_HANDLE;
+    return take_packet(p, WK_PORT, arg(1), arg(2), arg(3), arg(4));
+}
+
+// NtCreateWorkerFactory(handle *, access, OBJECT_ATTRIBUTES *, completion port, process, start routine,
+// start parameter, maximum thread count, stack reserve, stack commit)
+static uint32_t sys_create_worker_factory(kernel *k)
+{
+    object *port = port_from_handle(arg(3)), *o;
+    uint32_t st;
+
+    (void)k;
+    if (!port) return STATUS_INVALID_HANDLE;
+    if (nfacs == MAX_FACTORIES) return 0xC000009Au;
+    if ((st = ob_create(2, OB_FACTORY, "NtCreateWorkerFactory")) || !(o = created_object(st))) return st;
+    facs[nfacs] = (factory){ .obj = (int)(o - objs), .port = (int)(port - objs), .start = arg(5), .param = arg(6), .max = arg(7) };
+    o->fac = nfacs++;
+    return STATUS_SUCCESS;
+}
+
+static int factory_of_handle(uint32_t h)
+{
+    object *o = ob_from_handle(h);
+
+    return o && o->type == OB_FACTORY ? o->fac : -1;
+}
+
+// NtSetInformationWorkerFactory(handle, class, buffer, length): the thread maximum (5) is the only one that matters.
+static uint32_t sys_set_information_worker_factory(kernel *k)
+{
+    int fi = factory_of_handle(arg(0));
+
+    (void)k;
+    if (fi < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) == 5 && arg(3) >= 4 && in_guest(arg(2), 4)) facs[fi].max = rd32(arg(2));
+    return STATUS_SUCCESS;
+}
+
+// NtReleaseWorkerFactoryWorker(handle): "there is work in the pool's own queue". An idle worker wakes with an empty packet;
+// otherwise the release is kept as a credit that the next NtWaitForWorkViaWorkerFactory takes, and a worker is started.
+static uint32_t sys_release_worker_factory_worker(kernel *k)
+{
+    int fi = factory_of_handle(arg(0));
+
+    (void)k;
+    if (fi < 0) return STATUS_INVALID_HANDLE;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_FACTORY && thr[i].fac == fi) {
+            if (in_guest(thr[i].out[0], 16)) memset(K.cpu.mem + thr[i].out[0], 0, 16);
+            worker_result(thr[i].out[1], thr[i].out[2], 1);   // the release packet: all zero
+            wake(i, STATUS_SUCCESS);
+            return STATUS_SUCCESS;
+        }
+    facs[fi].credits++;
+    factory_spawn(fi);
+    return STATUS_SUCCESS;
+}
+
+// NtWaitForWorkViaWorkerFactory(handle, packets *, capacity, packets returned *, deferred work *): a worker asks for its next packet.
+static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
+{
+    int fi = factory_of_handle(arg(0));
+
+    (void)k;
+    if (fi < 0) return STATUS_INVALID_HANDLE;
+    thr[cur].fresh = 0;
+    if (!ioq_count(objs[facs[fi].port].q) && facs[fi].credits) {      // a release is waiting: an empty packet
+        facs[fi].credits--;
+        if (in_guest(arg(1), 16)) memset(K.cpu.mem + arg(1), 0, 16);
+        worker_result(arg(3), arg(4), 1);   // the release packet: all zero
+        return STATUS_SUCCESS;
+    }
+    return take_packet(&objs[facs[fi].port], WK_FACTORY, arg(1), arg(3), arg(4), 0);
+}
+
+// -- the scheduler --
+
+static int deadlock(void)
+{
+    static const char *states[] = { "free", "ready", "running", "blocked", "suspended", "dead" };
+    static const char *kinds[] = { "-", "NtWaitForAlertByThreadId", "wait on objects", "NtRemoveIoCompletion", "NtWaitForWorkViaWorkerFactory", "NtDelayExecution" };
+
+    fprintf(stderr, "nt-boot: ALL THREADS ARE BLOCKED and no timeout is pending: nothing can wake them (deadlock, or the program is idle)\n");
+    for (int i = 0; i < MAX_THREADS; i++) {
+        char a[160], b[160];
+
+        if (thr[i].state == TS_FREE || thr[i].state == TS_DEAD) continue;
+        fprintf(stderr, "  thread %#x%s: %s, %s\n    pc=%s lr=%s\n", thr[i].tid, i == 0 ? " (main)" : "", states[thr[i].state], kinds[thr[i].wait],
+                symbolize(thr[i].cpu.r[15], a, sizeof a), symbolize(thr[i].cpu.r[14], b, sizeof b));
+    }
+    return 127;
+}
+
+// The calling thread can no longer run (it blocked, died or yielded): load the next ready one into K.cpu. When every
+// thread waits, the clock jumps to the first deadline. Returns 0, or 127 when nothing can ever run again.
+static int schedule(void)
+{
+    uint64_t icount = K.cpu.icount;
+
+    thr[cur].cpu = K.cpu;           // also when the same thread continues: a wake may write its saved r0
+    for (;;) {
+        uint64_t now = now_ns(), earliest = NT_FOREVER;
+        int next = -1;
+
+        for (int i = 0; i < MAX_THREADS; i++) {
+            if (thr[i].state != TS_BLOCKED || thr[i].deadline == NT_FOREVER) continue;
+            if (thr[i].deadline <= now) wake(i, thr[i].wait == WK_SLEEP ? STATUS_SUCCESS : STATUS_TIMEOUT);
+            else if (thr[i].deadline < earliest) earliest = thr[i].deadline;
+        }
+        for (int j = 1; j <= MAX_THREADS && next < 0; j++)
+            if (thr[(cur + j) % MAX_THREADS].state == TS_READY) next = (cur + j) % MAX_THREADS;
+        if (next >= 0) {
+            cur = next;
+            K.cpu = thr[cur].cpu;
+            K.cpu.icount = icount;
+            thr[cur].state = TS_RUNNING;
+            return 0;
+        }
+        if (earliest == NT_FOREVER) return deadlock();
+        skew_ns += earliest - now;
+    }
+}
+
 static const svc_impl impls[] = {
     { "NtRaiseHardError", sys_hard_error },
     { "NtTestAlert", sys_ok },
@@ -1737,21 +2440,26 @@ static const svc_impl impls[] = {
     { "NtFlushKey", sys_registry_write },
     { "NtOpenDirectoryObject", sys_open_directory_object },
     { "NtCreateEvent", sys_create_event },
-    { "NtCreateMutant", sys_create_object },
+    { "NtCreateMutant", sys_create_mutant },
+    { "NtOpenMutant", sys_open_mutant },
+    { "NtReleaseMutant", sys_release_mutant },
     { "NtOpenEvent", sys_open_event },
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
     { "NtCreateWaitCompletionPacket", sys_create_object },
-    { "NtCreateIoCompletion", sys_create_object },
+    { "NtCreateIoCompletion", sys_create_io_completion },
+    { "NtSetIoCompletion", sys_set_io_completion },
+    { "NtRemoveIoCompletion", sys_remove_io_completion },
     { "NtCreateTimer", sys_create_object },
     { "NtCreateTimer2", sys_create_object },
-    { "NtSetInformationWorkerFactory", sys_ok },
+    { "NtSetInformationWorkerFactory", sys_set_information_worker_factory },
     { "NtShutdownWorkerFactory", sys_ok },
     { "NtTraceControl", sys_status_not_supported },
     { "NtAssociateWaitCompletionPacket", sys_ok },
     { "NtCancelWaitCompletionPacket", sys_ok },
-    { "NtCreateWorkerFactory", sys_create_object },
+    { "NtCreateWorkerFactory", sys_create_worker_factory },
+    { "NtWaitForWorkViaWorkerFactory", sys_wait_for_work_via_worker_factory },
     { "NtQuerySystemInformationEx", sys_query_system_information_ex },
     { "NtApphelpCacheControl", sys_status_not_found },
     { "NtQueryInformationJobObject", sys_status_access_denied },
@@ -1759,10 +2467,26 @@ static const svc_impl impls[] = {
     { "NtOpenThreadTokenEx", sys_status_no_token },
     { "NtOpenProcessToken", sys_status_no_token },
     { "NtOpenProcessTokenEx", sys_status_no_token },
-    { "NtCreateSemaphore", sys_create_object },
+    { "NtCreateSemaphore", sys_create_semaphore },
+    { "NtOpenSemaphore", sys_open_semaphore },
+    { "NtReleaseSemaphore", sys_release_semaphore },
     { "NtSetSecurityObject", sys_ok },
     { "NtInitializeRegistry", sys_ok },
-    { "NtReleaseWorkerFactoryWorker", sys_ok },
+    { "NtReleaseWorkerFactoryWorker", sys_release_worker_factory_worker },
+    { "NtWorkerFactoryWorkerReady", sys_ok },
+    { "NtSerializeBoot", sys_ok },
+    { "NtSetSystemInformation", sys_ok },
+    { "NtCreateThreadEx", sys_create_thread_ex },
+    { "NtResumeThread", sys_resume_thread },
+    { "NtTerminateThread", sys_terminate_thread },
+    { "NtQueryInformationThread", sys_query_information_thread },
+    { "NtWaitForSingleObject", sys_wait_for_single_object },
+    { "NtWaitForMultipleObjects", sys_wait_for_multiple_objects },
+    { "NtWaitForMultipleObjects32", sys_wait_for_multiple_objects },
+    { "NtDelayExecution", sys_delay_execution },
+    { "NtYieldExecution", sys_yield_execution },
+    { "NtWaitForAlertByThreadId", sys_wait_for_alert_by_thread_id },
+    { "NtAlertThreadByThreadId", sys_alert_thread_by_thread_id },
     { "NtQueryLicenseValue", sys_status_object_name_not_found },
     { "NtSetEvent", sys_set_event },
     { "NtResetEvent", sys_reset_event },
@@ -1818,10 +2542,10 @@ static int do_syscall(void)
 
             K.ring[slot].num = num;
             memcpy(K.ring[slot].a, a, sizeof K.ring[slot].a);
-            K.ring[slot].result = result == 0xfffffffeu ? 0 : result;
+            K.ring[slot].result = result == 0xfffffffeu || result == SVC_BLOCKED ? 0 : result;
             K.ring[slot].lr = K.cpu.r[14];
         }
-        if (result != 0xfffffffeu) K.cpu.r[0] = result;
+        if (result != 0xfffffffeu && result != SVC_BLOCKED) K.cpu.r[0] = result;
         if (K.trace)
             fprintf(stderr, "svc %-34s (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, a[0], a[1], a[2], a[3], a[4], a[5],
                     result == 0xfffffffeu ? K.cpu.r[0] : result);
@@ -1876,6 +2600,7 @@ int main(int argc, char **argv)
     K.heap_next = HEAP_START;
     ob_seed();
     reg_seed();
+    threads_init();
 
     snprintf(path, sizeof path, "%s/ntdll.dll", K.dir);
     if ((rc = load_image("ntdll.dll", path))) return rc;
@@ -1893,6 +2618,8 @@ int main(int argc, char **argv)
     // Initial CONTEXT: the thread will run RtlUserThreadStart(entry, peb) once the loader calls NtContinue.
     init = pe_export(K.cpu.mem + ntdll->base, ntdll->size, ntdll->base, "RtlUserThreadStart");
     if (!init) return die("ntdll.dll", "no RtlUserThreadStart export");
+    K.rtl_start = init;
+    K.ntdll_base = ntdll->base;
     wr32(CONTEXT_ADDR + 0x04, prog->entry | 1);                 // r0
     wr32(CONTEXT_ADDR + 0x08, PEB);                                 // r1
     wr32(CONTEXT_ADDR + 0x38, STACK_BASE - 0x20);                   // sp
@@ -1901,6 +2628,7 @@ int main(int argc, char **argv)
     wr32(CONTEXT_ADDR + 0x44, 0x01000000);                          // cpsr: Thumb
     init = pe_export(K.cpu.mem + ntdll->base, ntdll->size, ntdll->base, "LdrInitializeThunk");
     if (!init) return die("ntdll.dll", "no LdrInitializeThunk export");
+    K.ldr_init = init;
 
     K.cpu.r[0] = CONTEXT_ADDR;
     K.cpu.r[1] = ntdll->base;
@@ -1929,8 +2657,9 @@ int main(int argc, char **argv)
             if (K.itrace_from && K.cpu.icount >= K.itrace_from && K.cpu.icount < K.itrace_to) {
                 char a[160];
 
-                fprintf(stderr, "i%llu %s %02x%02x %02x%02x r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x\n", (unsigned long long)K.cpu.icount, symbolize(pc0, a, sizeof a),
-                        K.cpu.mem[pc0 + 1], K.cpu.mem[pc0], K.cpu.mem[pc0 + 3], K.cpu.mem[pc0 + 2], K.cpu.r[0], K.cpu.r[1], K.cpu.r[2], K.cpu.r[3], K.cpu.r[4], K.cpu.r[5]);
+                fprintf(stderr, "i%llu %s %02x%02x %02x%02x r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x r8=%x\n", (unsigned long long)K.cpu.icount, symbolize(pc0, a, sizeof a),
+                        K.cpu.mem[pc0 + 1], K.cpu.mem[pc0], K.cpu.mem[pc0 + 3], K.cpu.mem[pc0 + 2], K.cpu.r[0], K.cpu.r[1], K.cpu.r[2], K.cpu.r[3], K.cpu.r[4], K.cpu.r[5],
+                        K.cpu.r[6], K.cpu.r[7], K.cpu.r[8]);
             }
             st = thumb_run_one(&K.cpu);
             if (K.watch && rd32(K.watch) != before) {
@@ -1943,16 +2672,14 @@ int main(int argc, char **argv)
         if (st == STEP_OK) continue;
         if (st == STEP_SVC) {
             if ((rc = do_syscall())) return rc;
+            if (!K.exited && thr[cur].state != TS_RUNNING && (rc = schedule())) return rc;
             continue;
         }
         if (st == STEP_UDF && K.cpu.svc_imm == 0xfa) {
             // ntdll's ReadTimeStampCounter is "push {r11, lr}; mov r11, sp; udf #0xfa; pop {r11, pc}": the undefined instruction
             // is a trap to the kernel. Assumed (not documented): the kernel answers with a 64-bit counter in r0:r1.
-            struct timespec ts;
-            uint64_t t;
+            uint64_t t = now_ns();
 
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             K.cpu.r[0] = (uint32_t)t;
             K.cpu.r[1] = (uint32_t)(t >> 32);
             continue;

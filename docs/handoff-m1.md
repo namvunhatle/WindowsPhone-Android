@@ -11,7 +11,7 @@ Where the project is, how the current work loop runs, and what to do next. Writt
 
 ## Where the last run stopped
 
-**ntdll's loader init finishes, `smss.exe` starts and runs ~530k instructions** (strict mode, no `-k` needed) before it blocks. What `smss` does now, in order, all served by `nt-boot`:
+**ntdll's loader init finishes, `smss.exe` starts and runs ~563k instructions** (strict mode, no `-k` needed) up to `NtCreateUserProcess`. What `smss` does, in order, all served by `nt-boot`:
 
 - ALPC port `\SmApiPort` (placeholder handle, no clients), `\Device\VolumesSafeForWriteAccess` event, `\PendingRenameMutex`.
 - Registry: the SYSTEM hive from `<dir>/config/SYSTEM` is read at `\Registry\Machine\System` (`CurrentControlSet` follows `Select\Current`); `hive.c` is a read-only regf parser. Writes (`NtSetValueKey`) and keys created by the program live in memory on top of the hive; `\Registry\Machine\Hardware\Description\System\CentralProcessor\0` is seeded by `reg_seed()`. `Software` and the other hives are not loaded yet (extract them the same way when something asks for them).
@@ -21,9 +21,16 @@ Where the project is, how the current work loop runs, and what to do next. Writt
 - Handles ignore their low two tag bits, as the kernel does (ntdll sets them on file handles).
 - Interpreter: the 16-bit `udf` returns `STEP_UDF`; `udf #0xfa` is ntdll's `ReadTimeStampCounter` (assumed to be a kernel trap returning a 64-bit counter in `r0:r1`; only the `udf` was observed).
 
-**Where it blocks**: `smss` posts a thread pool work item (`TpPostWork`) and then sleeps on a condition variable (`RtlSleepConditionVariableSRW` -> `NtWaitForAlertByThreadId`, no timeout), expecting a worker thread to run the work and wake it. `nt-boot` has one thread, so this is the end of the single-thread road. Before that it also created an IO completion port, a worker factory, timers and wait completion packets (placeholders).
+**Threads work now** (cooperative scheduler in `nt-boot.c`, section "threads, waits and completion ports"). Every guest thread has its own `thumb_cpu`, TEB and stack; the running thread goes on until it blocks (wait, sleep, empty completion port), dies or yields, then the next ready thread is loaded into `K.cpu`. A blocked thread is woken by whoever satisfies its wait, which writes the result into the thread's saved `r0` (the syscall returns the marker `SVC_BLOCKED` so `do_syscall` leaves `r0` alone). When every thread sleeps, the virtual clock jumps to the first deadline; when every thread waits forever, the run stops with a report of each thread (exit code 127). What exists:
 
-Next: threads. A cooperative scheduler is the smallest step: thread objects with their own `thumb_cpu` registers and stack, `NtCreateThreadEx`/`NtCreateThread`, `NtWaitForAlertByThreadId` / `NtAlertThreadByThreadId`, `NtWaitForSingleObject`/`NtWaitForMultipleObjects` on events, and worker factories that start threads at the `StartRoutine` given to `NtCreateWorkerFactory` and feed them from `NtSetIoCompletion`/`NtRemoveIoCompletion` (`NtWaitForWorkViaWorkerFactory`, `NtReleaseWorkerFactoryWorker`). When the running thread blocks, run another one; if every thread is blocked forever, stop with a report.
+- `NtCreateThreadEx` (CREATE_SUSPENDED, ClientId and TEB attributes), `NtResumeThread`, `NtTerminateThread` (the last thread ends the process), `NtQueryInformationThread` class 0. A new thread starts in `LdrInitializeThunk` with a CONTEXT whose pc is `RtlUserThreadStart(start, param)`, as the kernel does. Thread ids: 0x104 (main), then 0x108, 0x10c...
+- `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, `NtDelayExecution`, `NtYieldExecution` on events (auto-reset too), mutants, semaphores and thread objects; timeouts become deadlines through `ntime.c`.
+- `NtWaitForAlertByThreadId` / `NtAlertThreadByThreadId` (the base of ntdll's condition variables and SRW locks); an alert that arrives first is remembered.
+- I/O completion ports are FIFOs (`ioq.c`): `NtSetIoCompletion`, `NtRemoveIoCompletion`. Worker factories are bound to a port: `NtCreateWorkerFactory`, `NtWaitForWorkViaWorkerFactory(handle, packets, capacity, returned *, deferred work *)`, `NtReleaseWorkerFactoryWorker`, `NtSetInformationWorkerFactory` (class 5 = maximum threads). A worker is started at `StartRoutine(StartParameter)` when packets wait or a release is pending and no worker is idle or still starting (at most 8 per factory).
+
+Assumptions that are not documented, only observed to work with this ntdll: `NtWaitForAlertByThreadId` returns `STATUS_ALERTED` (0x101) when alerted; a release (`NtReleaseWorkerFactoryWorker`) with no packet makes the next `NtWaitForWorkViaWorkerFactory` return one all-zero packet (count 1, no deferred work), and the worker then runs the pool's own user-mode queue. There is no preemption: a thread that spins on a flag another thread must set never gives way (the instruction limit catches it).
+
+`smss.exe` now runs ~563k instructions: its thread pool worker threads start and run smss code, it reads the registry, creates and maps a section and two events, and stops at **`NtCreateUserProcess`** (called from `RtlCreateUserProcess`, to start the next session-manager child). Other calls it makes that are answered "not implemented" or an error in `-k` mode and may matter next: `NtQuerySystemInformation` class `0x8a`, `NtQueryInformationProcess` class `0x17`, `NtOpenThreadToken`/`NtOpenProcessToken` (no token). `NtSerializeBoot` and `NtSetSystemInformation` are accepted and ignored.
 
 ## Work loop (the real files are only on the maintainer's Mac)
 
@@ -38,7 +45,7 @@ Send whole tarballs, not single files: copying single files between the chat and
 
 ## Next steps (plan.md M1)
 
-1. Threads and waits (see above), so `smss`'s thread pool and ALPC threads can run; then the rest of `smss` start-up: process creation for `autochk`/`csrss`/`winlogon`-style children (`NtCreateUserProcess`), page file, `SbApiPort`.
+1. `NtCreateUserProcess`: a second process needs its own address space, but `nt-boot` has one flat 2 GiB guest. Options: a second `nt-boot` instance (fork) per process with the object table shared through a small host-side server, or one guest per process inside the same host process with the thread table keyed by process. Decide before writing code. Then `NtQuerySystemInformation 0x8a`, tokens (`NtOpenProcessToken`, `NtQueryInformationToken`), page file, `SbApiPort`, and real ALPC so `smss` can talk to its children.
 2. A virtual address space tracker instead of the bump allocator (`guest_alloc`/`NtAllocateVirtualMemory` share `heap_next`, nothing is ever freed); a writable file layer (an overlay directory) instead of denying creation.
 3. More registry hives when asked for (`SOFTWARE`, `DRIVERS`...), then real ALPC (connect, send, receive) so a second process can talk to `smss`.
 4. Syscall tracer and conformance tests; move the duplicated loader code from `m0-nt/nt-run.c` and `m1-boot/nt-boot.c` into one shared file; split `nt-boot.c` (object manager, registry, files and sections are about 1000 lines of it now).
