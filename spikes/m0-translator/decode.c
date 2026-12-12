@@ -573,7 +573,36 @@ static void decode32(uint16_t hw1, uint16_t hw2, thumb_insn *d)
             unsigned type = BITS(hw2, 11, 8);
             unsigned n = type == 7 ? 1 : type == 10 ? 2 : type == 6 ? 3 : type == 2 ? 4 : 0;
 
-            if (BITS(hw1, 7, 7) || !n || BITS(hw1, 3, 0) == 15) { unsupported(d); break; }
+            if (BITS(hw1, 7, 7)) { // single element structures: one lane, or all lanes (size field 3)
+                unsigned size = BITS(hw2, 11, 10), nn = BITS(hw2, 9, 8) + 1, load = BITS(hw1, 5, 5), ia = BITS(hw2, 7, 4);
+                unsigned stride = 1, lane = 0, regs = nn;
+
+                d->imm = (BITS(hw1, 6, 6) << 4) | BITS(hw2, 15, 12);
+                d->rn = (uint8_t)BITS(hw1, 3, 0);
+                d->rm = (uint8_t)BITS(hw2, 3, 0);
+                d->rs = (uint8_t)nn;
+                if (size == 3) {
+                    if (!load) { unsupported(d); break; }
+                    stride = BITS(ia, 1, 1) ? 2 : 1;
+                    if (nn == 1) { regs = stride; stride = 1; }
+                    size = (nn == 4 && BITS(ia, 3, 2) == 3) ? 2 : BITS(ia, 3, 2);
+                    if (size == 3) { unsupported(d); break; }
+                    d->op = T_VLDA;
+                } else {
+                    if (size == 0) lane = BITS(ia, 3, 1);
+                    else if (size == 1) { lane = BITS(ia, 3, 2); stride = BITS(ia, 1, 1) ? 2 : 1; }
+                    else { lane = BITS(ia, 3, 3); stride = BITS(ia, 2, 2) ? 2 : 1; }
+                    if (nn == 1) stride = 1;
+                    d->op = load ? T_VLDL : T_VSTL;
+                }
+                d->sh = (uint8_t)size;
+                d->shamt = (uint8_t)lane;
+                d->s = (uint8_t)stride;
+                d->list = (uint16_t)regs;
+                if (d->rn == 15 || d->imm + (nn == 1 ? regs - 1 : (nn - 1) * stride) > 31) unsupported(d);
+                break;
+            }
+            if (!n || BITS(hw1, 3, 0) == 15) { unsupported(d); break; }
             d->op = BITS(hw1, 5, 5) ? T_VLD1 : T_VST1; // vld1/vst1, multiple single-element structures
             d->imm = (BITS(hw1, 6, 6) << 4) | BITS(hw2, 15, 12);
             d->rn = (uint8_t)BITS(hw1, 3, 0);

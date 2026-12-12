@@ -25,6 +25,7 @@ enum thumb_op {
     T_LDM, T_STM,
     T_LDREX, T_LDREXB, T_LDREXH, T_STREX, T_STREXB, T_STREXH, T_CLREX, T_LDREXD, T_STREXD,
     T_VLD1, T_VST1,                           // NEON vld1/vst1 multiple registers: imm = first D register, rs = count, rn, rm (13 = write back by size, 15 = none)
+    T_VLDL, T_VSTL, T_VLDA,                   // NEON vldN/vstN to one lane, vldN to all lanes: imm = first D, rs = N, sh = log2 element size, shamt = lane, s = register stride, list = D registers (all lanes)
     T_MRS, T_MSR,                             // apsr read/write; msr imm = mask (bit1 nzcvq, bit0 ge)
     T_MRC, T_MCR,                             // coprocessor 15 register transfers; imm = opc1<<12 | crn<<8 | opc2<<4 | crm
     T_NOP,

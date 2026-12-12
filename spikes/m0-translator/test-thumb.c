@@ -340,6 +340,8 @@ static const exec_case exec_cases[] = {
   { "mrs r0, apsr", .code = {0xf3ef, 0x8000}, .ncode = 2, .steps = 1, .flags_in = "NC", .out = {{1, 0xa0000000}}, .flags_out = "NC", },
   { "msr apsr_nzcvq, r1", .code = {0xf381, 0x8800}, .ncode = 2, .steps = 1, .in = {{2, 0x50000000}}, .flags_out = "ZV", },
   { "vld1.8 {d0-d1}, [r1]!", .code = {0xf921, 0x0a0d}, .ncode = 2, .steps = 1, .in = {{2, 0x1000}}, .out = {{2, 0x1010}}, .flags_out = "", .mem_in = {{0x1000, 0x11223344}}, },
+  { "vld4.8 {d0[0],d1[0],d2[0],d3[0]}, [r1]!; vst4.8 {...}, [r3]!", .code = {0xf9a1, 0x030d, 0xf983, 0x030d}, .ncode = 4, .steps = 2, .in = {{2, 0x1000}, {4, 0x2000}}, .out = {{2, 0x1004}, {4, 0x2004}}, .flags_out = "", .mem_in = {{0x1000, 0x04030201}}, .mem_out = {{0x2000, 0x04030201}}, },
+  { "vld1.8 {d0[]}, [r1]; vst1.8 {d0[3]}, [r3]; vld1.16 {d1[2]},[r1]", .code = {0xf9a1, 0x0c0f, 0xf983, 0x006f, 0xf9a1, 0x148f}, .ncode = 6, .steps = 3, .in = {{2, 0x1000}, {4, 0x2000}}, .flags_out = "", .mem_in = {{0x1000, 0x00000007}}, .mem_out = {{0x2000, 0x00000007}}, },
   { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .in = {{2, 0x100}}, .out = {{1, 0x7f}}, .flags_out = "", },
   { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .in = {{2, 0xffffff00}}, .out = {{1, 0xffffff80}}, .flags_out = "", },
   { "uqsub16 r2, r3, r2", .code = {0xfad3, 0xf252}, .ncode = 2, .steps = 1, .in = {{3, 0x20000}, {4, 0x10001}}, .out = {{3, 0x1}}, .flags_out = "", },

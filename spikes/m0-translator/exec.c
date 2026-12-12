@@ -538,6 +538,31 @@ static thumb_step execute(ctx *x)
         else if (d->rm != 15) c->r[d->rn] = a + c->r[d->rm];
         return STEP_OK;
     }
+    case T_VLDL: case T_VSTL: case T_VLDA: {
+        thumb_cpu *c = x->c;
+        uint32_t a = c->r[d->rn], es = 1u << d->sh, bytes = es * d->rs;
+
+        if ((uint64_t)a + bytes > c->mem_size) { c->fault_addr = a; return STEP_MEM_FAULT; }
+        for (unsigned i = 0; i < d->rs; i++) {
+            uint32_t addr = a + es * i;
+
+            if (d->op == T_VLDA) {
+                unsigned first = d->rs == 1 ? 0 : i, count = d->rs == 1 ? d->list : 1;
+
+                for (unsigned r = 0; r < count; r++) {
+                    uint8_t *reg = (uint8_t *)&c->d[d->imm + (d->rs == 1 ? r : first * d->s)];
+                    for (unsigned l = 0; l < 8 / es; l++) memcpy(reg + l * es, c->mem + addr, es);
+                }
+            } else {
+                uint8_t *reg = (uint8_t *)&c->d[d->imm + i * d->s] + d->shamt * es;
+                if (d->op == T_VLDL) memcpy(reg, c->mem + addr, es);
+                else memcpy(c->mem + addr, reg, es);
+            }
+        }
+        if (d->rm == 13) c->r[d->rn] = a + bytes;
+        else if (d->rm != 15) c->r[d->rn] = a + c->r[d->rm];
+        return STEP_OK;
+    }
     case T_MRS: {
         thumb_cpu *c = x->c;
         c->r[d->rd] = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28) |
