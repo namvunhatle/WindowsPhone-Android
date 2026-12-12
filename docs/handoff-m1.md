@@ -11,9 +11,13 @@ Where the project is, how the current work loop runs, and what to do next. Writt
 
 ## Where the last run stopped
 
-ntdll init ran ~17.5k instructions, then failed because `NtQuerySystemInformation` class `0x37` (SystemNumaProcessorMap, 264-byte buffer) returned an error. Class `0x37` is now implemented (last commit on #16), but the run with it has not been seen yet. Expect the next missing piece to appear in the report.
+ntdll init now runs ~20.9k instructions. Fixed since the first run: `mrs`/`msr` (APSR), NEON `vld1`/`vst1` multiple registers, NEON `vldN`/`vstN` single-lane and all-lanes (ntdll's `memcpy` uses them), `NtQuerySystemInformation` class `0x37`. The last run stopped at `NtOpenDirectoryObject` (OBJECT_ATTRIBUTES at `0x6a2df6d0`, probably `\KnownDlls`), which was unimplemented and led to `NtRaiseHardError 0xc0000145` and exit `0xc0000002`. It now returns `STATUS_OBJECT_NAME_NOT_FOUND` (src9, last commit on #16); that run has not been seen yet. `NtOpenKey` already returns not-found for the IFEO and session manager keys and the loader continues.
 
-## Work loop (the maintainer runs the real files; the cloud session cannot see them)
+Next: run `build/nt-boot -k <dlls> smss.exe 2>&1 | tail -60` on the Mac and fix whatever the report shows. Goal of this stage: ntdll loader init finishes and control reaches `smss.exe`'s entry point.
+
+## Work loop (the real files are only on the maintainer's Mac)
+
+Preferred: run the session locally on the Mac (Claude Code in the repo folder), so the real ntdll can be run and the loop is edit, `make`, run, no tarballs. The steps below are the fallback for a cloud session, which cannot reach the Mac.
 
 1. Edit and test in the cloud: `make -C spikes/m1-boot test` (fake ntdll, no firmware), `scripts/ci.sh`.
 2. Commit, push to the PR branch, build a tarball: `git archive --format=tar.gz -o spikes/m1-boot/build/nt-boot-srcN.tar.gz HEAD spikes/m1-boot spikes/m0-translator spikes/m0-pe`, send it with SendUserFile.
