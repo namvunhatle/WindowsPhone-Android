@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Thumb-2 interpreter: decodes and executes one instruction per call. No translation cache.
+#include <string.h>
+
+#include "thumb.h"
+
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "guest memory is accessed in host byte order");
+
+// ---- memory ----------------------------------------------------------------------------------
+
+static int mem_read(thumb_cpu *c, uint32_t a, unsigned n, uint32_t *v)
+{
+    uint32_t x = 0;
+
+    if ((uint64_t)a + n > c->mem_size) { c->fault_addr = a; return 0; }
+    memcpy(&x, c->mem + a, n);
+    *v = x;
+    return 1;
+}
+
+static int mem_write(thumb_cpu *c, uint32_t a, unsigned n, uint32_t v)
+{
+    if ((uint64_t)a + n > c->mem_size) { c->fault_addr = a; return 0; }
+    memcpy(c->mem + a, &v, n);
+    return 1;
+}
+
+// ---- arithmetic ------------------------------------------------------------------------------
+
+static uint32_t add_carry(uint32_t x, uint32_t y, uint32_t carry_in, uint8_t *carry, uint8_t *overflow)
+{
+    uint64_t u = (uint64_t)x + y + carry_in;
+    int64_t s = (int64_t)(int32_t)x + (int32_t)y + carry_in;
+    uint32_t r = (uint32_t)u;
+
+    *carry = (uint8_t)(u >> 32);
+    *overflow = (int64_t)(int32_t)r != s;
+    return r;
+}
+
+// Shift `v` by `amt` (0..255 for register shifts); `carry` is the carry in and out.
+static uint32_t shift_c(uint32_t v, unsigned type, uint32_t amt, uint8_t *carry)
+{
+    if (type == SH_RRX) {
+        uint32_t r = (v >> 1) | ((uint32_t)*carry << 31);
+        *carry = v & 1;
+        return r;
+    }
+    if (amt == 0) return v;
+    switch (type) {
+    case SH_LSL:
+        if (amt < 32) { *carry = (v >> (32 - amt)) & 1; return v << amt; }
+        *carry = amt == 32 ? v & 1 : 0;
+        return 0;
+    case SH_LSR:
+        if (amt < 32) { *carry = (v >> (amt - 1)) & 1; return v >> amt; }
+        *carry = amt == 32 ? v >> 31 : 0;
+        return 0;
+    case SH_ASR:
+        if (amt < 32) { *carry = (v >> (amt - 1)) & 1; return (uint32_t)((int32_t)v >> amt); }
+        *carry = v >> 31;
+        return (uint32_t)((int32_t)v >> 31);
+    default: // SH_ROR
+        amt &= 31;
+        if (amt) v = (v >> amt) | (v << (32 - amt));
+        *carry = v >> 31;
+        return v;
+    }
+}
+
+static uint32_t ror32(uint32_t v, unsigned n)
+{
+    n &= 31;
+    return n ? (v >> n) | (v << (32 - n)) : v;
+}
+
+static int cond_pass(const thumb_cpu *c, unsigned cond)
+{
+    int r;
+
+    switch (cond >> 1) {
+    case 0: r = c->z; break;
+    case 1: r = c->c; break;
+    case 2: r = c->n; break;
+    case 3: r = c->v; break;
+    case 4: r = c->c && !c->z; break;
+    case 5: r = c->n == c->v; break;
+    case 6: r = c->n == c->v && !c->z; break;
+    default: return 1; // al
+    }
+    return (cond & 1) ? !r : r;
+}
+
+static uint32_t field_mask(unsigned width) { return width >= 32 ? 0xffffffffu : (1u << width) - 1; }
+
+// ---- instruction execution -------------------------------------------------------------------
+
+typedef struct {
+    thumb_cpu *c;
+    const thumb_insn *d;
+    uint32_t pc;     // address of this instruction; the architectural pc reads as pc + 4
+    int in_it;
+} ctx;
+
+static uint32_t reg(const ctx *x, unsigned n) { return n == 15 ? x->pc + 4 : x->c->r[n]; }
+
+// BXWritePC: bit 0 clear means ARM state, which this interpreter does not support.
+static thumb_step interwork(thumb_cpu *c, uint32_t target)
+{
+    c->r[15] = target & ~1u;
+    return (target & 1) ? STEP_OK : STEP_ARM_STATE;
+}
+
+static void set_nz(thumb_cpu *c, uint32_t r)
+{
+    c->n = r >> 31;
+    c->z = r == 0;
+}
+
+static thumb_step exec_dp(ctx *x)
+{
+    thumb_cpu *c = x->c;
+    const thumb_insn *d = x->d;
+    uint8_t carry = c->c, overflow = c->v;
+    uint32_t a, b, r = 0;
+    int setflags = d->s == S_YES || (d->s == S_OUTSIDE_IT && !x->in_it), arith = 0, write = 1;
+
+    a = (d->rn == 15 && d->o2 == O2_IMM) ? (x->pc + 4) & ~3u : reg(x, d->rn);
+    switch (d->o2) {
+    case O2_IMM:
+        b = d->imm;
+        if (d->imm_carry >= 0) carry = (uint8_t)d->imm_carry;
+        break;
+    case O2_REG: b = shift_c(reg(x, d->rm), d->sh, d->shamt, &carry); break;
+    case O2_RSR: b = shift_c(reg(x, d->rm), d->sh, c->r[d->rs] & 0xff, &carry); break;
+    default: b = 0; break;
+    }
+
+    switch (d->op) {
+    case T_AND: case T_TST: r = a & b; break;
+    case T_EOR: case T_TEQ: r = a ^ b; break;
+    case T_ORR: r = a | b; break;
+    case T_BIC: r = a & ~b; break;
+    case T_ORN: r = a | ~b; break;
+    case T_MOV: r = b; break;
+    case T_MVN: r = ~b; break;
+    case T_ADD: case T_CMN: arith = 1; r = add_carry(a, b, 0, &carry, &overflow); break;
+    case T_ADC: arith = 1; r = add_carry(a, b, c->c, &carry, &overflow); break;
+    case T_SUB: case T_CMP: arith = 1; r = add_carry(a, ~b, 1, &carry, &overflow); break;
+    case T_SBC: arith = 1; r = add_carry(a, ~b, c->c, &carry, &overflow); break;
+    case T_RSB: arith = 1; r = add_carry(b, ~a, 1, &carry, &overflow); break;
+    case T_MOVT: r = (a & 0xffff) | (d->imm << 16); break;
+    }
+    if (d->op == T_TST || d->op == T_TEQ || d->op == T_CMP || d->op == T_CMN) write = 0;
+    if (setflags) {
+        set_nz(c, r);
+        c->c = carry;
+        if (arith) c->v = overflow;
+    }
+    if (write) {
+        if (d->rd == 15) c->r[15] = r & ~1u;
+        else c->r[d->rd] = r;
+    }
+    return STEP_OK;
+}
+
+static thumb_step exec_misc_alu(ctx *x)
+{
+    thumb_cpu *c = x->c;
+    const thumb_insn *d = x->d;
+    uint32_t m = c->r[d->rm], n = c->r[d->rn], r = 0;
+    uint64_t p;
+
+    switch (d->op) {
+    case T_UBFX: r = (n >> d->imm) & field_mask(d->shamt); break;
+    case T_SBFX: {
+        unsigned w = d->shamt;
+        r = (n >> d->imm) & field_mask(w);
+        if (w < 32 && (r >> (w - 1))) r |= ~field_mask(w);
+        break;
+    }
+    case T_BFI: case T_BFC: {
+        uint32_t mask = field_mask(d->shamt) << d->imm;
+        r = (c->r[d->rd] & ~mask) | (d->op == T_BFI ? (n << d->imm) & mask : 0);
+        break;
+    }
+    case T_CLZ: r = m ? (uint32_t)__builtin_clz(m) : 32; break;
+    case T_RBIT:
+        for (int i = 0; i < 32; i++) r |= ((m >> i) & 1u) << (31 - i);
+        break;
+    case T_REV: r = __builtin_bswap32(m); break;
+    case T_REV16: r = ((m & 0x00ff00ffu) << 8) | ((m >> 8) & 0x00ff00ffu); break;
+    case T_REVSH: r = (uint32_t)(int32_t)(int16_t)__builtin_bswap16((uint16_t)m); break;
+    case T_SXTB: case T_UXTB: case T_SXTH: case T_UXTH:
+        r = ror32(m, d->imm);
+        if (d->op == T_SXTB) r = (uint32_t)(int32_t)(int8_t)r;
+        else if (d->op == T_UXTB) r &= 0xff;
+        else if (d->op == T_SXTH) r = (uint32_t)(int32_t)(int16_t)r;
+        else r &= 0xffff;
+        if (d->rn != 15) r += n;
+        break;
+    case T_SXTB16: case T_UXTB16: {
+        uint32_t t = ror32(m, d->imm), lo, hi;
+        lo = d->op == T_SXTB16 ? (uint32_t)(int32_t)(int8_t)t : t & 0xff;
+        hi = d->op == T_SXTB16 ? (uint32_t)(int32_t)(int8_t)(t >> 16) : (t >> 16) & 0xff;
+        if (d->rn != 15) { lo += n; hi += n >> 16; }
+        r = (lo & 0xffff) | (hi << 16);
+        break;
+    }
+    case T_MUL: r = n * m; break;
+    case T_MLA: r = n * m + c->r[d->rs]; break;
+    case T_MLS: r = c->r[d->rs] - n * m; break;
+    case T_UDIV: r = m ? n / m : 0; break;
+    case T_SDIV:
+        if (!m) r = 0;
+        else if ((int32_t)n == INT32_MIN && (int32_t)m == -1) r = n;
+        else r = (uint32_t)((int32_t)n / (int32_t)m);
+        break;
+    case T_UMULL: case T_UMLAL: case T_SMULL: case T_SMLAL:
+        p = (d->op == T_UMULL || d->op == T_UMLAL) ? (uint64_t)n * m
+                                                   : (uint64_t)((int64_t)(int32_t)n * (int32_t)m);
+        if (d->op == T_UMLAL || d->op == T_SMLAL) p += ((uint64_t)c->r[d->rd] << 32) | c->r[d->rs];
+        c->r[d->rs] = (uint32_t)p; // RdLo
+        c->r[d->rd] = (uint32_t)(p >> 32); // RdHi
+        return STEP_OK;
+    }
+    c->r[d->rd] = r;
+    if (d->op == T_MUL && d->s != S_NO && (d->s == S_YES || !x->in_it)) set_nz(c, r);
+    return STEP_OK;
+}
+
+static thumb_step exec_branch(ctx *x)
+{
+    thumb_cpu *c = x->c;
+    const thumb_insn *d = x->d;
+    uint32_t next = x->pc + d->len, target = x->pc + 4 + d->imm;
+
+    switch (d->op) {
+    case T_B:
+        if (d->cond == 14 || x->in_it || cond_pass(c, d->cond)) c->r[15] = target;
+        return STEP_OK;
+    case T_BL: c->r[14] = next | 1; c->r[15] = target; return STEP_OK;
+    case T_BX: return interwork(c, reg(x, d->rm));
+    case T_BLX: {
+        uint32_t t = reg(x, d->rm);
+        c->r[14] = next | 1;
+        return interwork(c, t);
+    }
+    case T_CBZ: if (c->r[d->rn] == 0) c->r[15] = target; return STEP_OK;
+    case T_CBNZ: if (c->r[d->rn] != 0) c->r[15] = target; return STEP_OK;
+    case T_TBB: case T_TBH: {
+        uint32_t base = reg(x, d->rn), v;
+        int ok = d->op == T_TBB ? mem_read(c, base + c->r[d->rm], 1, &v) : mem_read(c, base + 2 * c->r[d->rm], 2, &v);
+        if (!ok) return STEP_MEM_FAULT;
+        c->r[15] = x->pc + 4 + 2 * v;
+        return STEP_OK;
+    }
+    case T_IT: c->itstate = (uint8_t)d->list; return STEP_OK;
+    default: // T_SVC
+        c->svc_imm = d->imm;
+        return STEP_SVC;
+    }
+}
+
+static unsigned access_size(unsigned op)
+{
+    switch (op) {
+    case T_LDRB: case T_LDRSB: case T_STRB: case T_LDREXB: case T_STREXB: return 1;
+    case T_LDRH: case T_LDRSH: case T_STRH: case T_LDREXH: case T_STREXH: return 2;
+    default: return 4;
+    }
+}
+
+static thumb_step exec_mem(ctx *x)
+{
+    thumb_cpu *c = x->c;
+    const thumb_insn *d = x->d;
+    uint32_t base = d->rn == 15 ? (x->pc + 4) & ~3u : c->r[d->rn], v = 0;
+    unsigned size = access_size(d->op);
+    uint32_t offset, off_addr, addr;
+    uint8_t carry = 0;
+
+    offset = d->o2 == O2_REG ? shift_c(c->r[d->rm], SH_LSL, d->shamt, &carry) : d->imm;
+    off_addr = d->add ? base + offset : base - offset;
+    addr = d->idx ? off_addr : base;
+
+    switch (d->op) {
+    case T_LDR: case T_LDRB: case T_LDRH: case T_LDRSB: case T_LDRSH:
+        if (!mem_read(c, addr, size, &v)) return STEP_MEM_FAULT;
+        if (d->op == T_LDRSB) v = (uint32_t)(int32_t)(int8_t)v;
+        else if (d->op == T_LDRSH) v = (uint32_t)(int32_t)(int16_t)v;
+        if (d->wb) c->r[d->rn] = off_addr;
+        if (d->rd == 15) return interwork(c, v);
+        c->r[d->rd] = v;
+        return STEP_OK;
+    case T_STR: case T_STRB: case T_STRH:
+        if (!mem_write(c, addr, size, c->r[d->rd])) return STEP_MEM_FAULT;
+        if (d->wb) c->r[d->rn] = off_addr;
+        return STEP_OK;
+    case T_LDRD: {
+        uint32_t v2;
+        if (!mem_read(c, addr, 4, &v) || !mem_read(c, addr + 4, 4, &v2)) return STEP_MEM_FAULT;
+        if (d->wb) c->r[d->rn] = off_addr;
+        c->r[d->rd] = v;
+        c->r[d->rs] = v2;
+        return STEP_OK;
+    }
+    case T_STRD:
+        if (!mem_write(c, addr, 4, c->r[d->rd]) || !mem_write(c, addr + 4, 4, c->r[d->rs])) return STEP_MEM_FAULT;
+        if (d->wb) c->r[d->rn] = off_addr;
+        return STEP_OK;
+    case T_LDREX: case T_LDREXB: case T_LDREXH:
+        addr = base + d->imm;
+        if (!mem_read(c, addr, size, &v)) return STEP_MEM_FAULT;
+        c->excl_valid = 1;
+        c->excl_addr = addr;
+        c->r[d->rd] = v;
+        return STEP_OK;
+    default: // T_STREX, T_STREXB, T_STREXH
+        addr = base + d->imm;
+        if (c->excl_valid && c->excl_addr == addr) {
+            if (!mem_write(c, addr, size, c->r[d->rm])) return STEP_MEM_FAULT;
+            c->r[d->rd] = 0;
+        } else {
+            c->r[d->rd] = 1;
+        }
+        c->excl_valid = 0;
+        return STEP_OK;
+    }
+}
+
+static thumb_step exec_multiple(ctx *x)
+{
+    thumb_cpu *c = x->c;
+    const thumb_insn *d = x->d;
+    unsigned count = (unsigned)__builtin_popcount(d->list);
+    uint32_t base = c->r[d->rn], addr = d->add ? base : base - 4 * count, v;
+    uint32_t wback = d->add ? base + 4 * count : base - 4 * count;
+    thumb_step result = STEP_OK;
+
+    for (unsigned i = 0; i < 16; i++) {
+        if (!((d->list >> i) & 1)) continue;
+        if (d->op == T_STM) {
+            if (!mem_write(c, addr, 4, i == 15 ? x->pc + 4 : c->r[i])) return STEP_MEM_FAULT;
+        } else {
+            if (!mem_read(c, addr, 4, &v)) return STEP_MEM_FAULT;
+            if (i == 15) result = interwork(c, v);
+            else c->r[i] = v;
+        }
+        addr += 4;
+    }
+    if (d->wb) c->r[d->rn] = wback;
+    return result;
+}
+
+static thumb_step execute(ctx *x)
+{
+    const thumb_insn *d = x->d;
+
+    switch (d->op) {
+    case T_AND: case T_EOR: case T_SUB: case T_RSB: case T_ADD: case T_ADC: case T_SBC: case T_ORR:
+    case T_BIC: case T_ORN: case T_MOV: case T_MVN: case T_TST: case T_TEQ: case T_CMP: case T_CMN:
+    case T_MOVT:
+        return exec_dp(x);
+    case T_UBFX: case T_SBFX: case T_BFI: case T_BFC: case T_CLZ: case T_RBIT: case T_REV: case T_REV16:
+    case T_REVSH: case T_SXTB: case T_SXTH: case T_UXTB: case T_UXTH: case T_SXTB16: case T_UXTB16: case T_MUL: case T_MLA: case T_MLS:
+    case T_UMULL: case T_SMULL: case T_UMLAL: case T_SMLAL: case T_UDIV: case T_SDIV:
+        return exec_misc_alu(x);
+    case T_B: case T_BL: case T_BX: case T_BLX: case T_CBZ: case T_CBNZ: case T_TBB: case T_TBH: case T_IT:
+    case T_SVC:
+        return exec_branch(x);
+    case T_LDM: case T_STM: return exec_multiple(x);
+    case T_CLREX: x->c->excl_valid = 0; return STEP_OK;
+    case T_NOP: return STEP_OK;
+    case T_UNSUPPORTED: return STEP_UNSUPPORTED;
+    default: return exec_mem(x);
+    }
+}
+
+thumb_step thumb_run_one(thumb_cpu *c)
+{
+    uint32_t pc = c->r[15], v = 0;
+    uint16_t hw2 = 0;
+    thumb_insn d;
+    ctx x = { c, &d, pc, c->itstate != 0 };
+    thumb_step result = STEP_OK;
+
+    if (!mem_read(c, pc, 2, &v)) return STEP_MEM_FAULT;
+    if (thumb_is_wide((uint16_t)v)) {
+        uint32_t w;
+        if (!mem_read(c, pc + 2, 2, &w)) return STEP_MEM_FAULT;
+        hw2 = (uint16_t)w;
+    }
+    thumb_decode((uint16_t)v, hw2, &d);
+
+    c->r[15] = pc + d.len;
+    if (!x.in_it || cond_pass(c, c->itstate >> 4)) result = execute(&x);
+    if (result == STEP_MEM_FAULT || result == STEP_UNSUPPORTED) {
+        c->r[15] = pc; // leave the pc on the faulting instruction
+        return result;
+    }
+    if (x.in_it) c->itstate = (c->itstate & 7) ? (uint8_t)((c->itstate & 0xe0) | ((c->itstate << 1) & 0x1f)) : 0;
+    c->icount++;
+    return result;
+}

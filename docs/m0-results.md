@@ -44,3 +44,14 @@ Raw output: `spikes/m0-probe/results/A024.txt` and `A024-app.txt` (git-ignored; 
 - JIT: RW then RX and memfd dual mapping both work; plan on one of these, not RWX.
 - 32-bit address space: mapping below 4 GiB works (`lowmem.*` all yes), including a 64 KiB-aligned map, so a 32-bit guest fits.
 - Open: phantom-process limit behaviour, and `aarch32.exec` and RWX rechecked from a proper app build.
+
+## M0.2 Interpreter
+
+Source: [spikes/m0-translator](../spikes/m0-translator). `make bench` runs the same integer workload natively and in the interpreter (`-O2` armv7 Thumb-2 guest, 500 repetitions) and prints the slowdown.
+
+| Where | Native | Interpreter | Slowdown | Guest speed |
+| --- | --- | --- | --- | --- |
+| CI-class x86_64 host (reference only) | 0.0099 s | 1.089 s | 110x | 95 MIPS |
+| Nothing Phone 3, app context | pending | pending | pending | pending |
+
+The host row only shows the interpreter is working; the number that matters is the device row. The interpreter decodes every instruction each time and has no translation cache, so it is a lower bound on what the M2 JIT must beat.
