@@ -8,6 +8,10 @@ COMMON  := -O2 -ffreestanding -nostdlib -static -fno-stack-protector -fno-pic -f
 
 all: $(BUILD)/probe $(BUILD)/hello-armv7
 
+# Same probe as static-pie (ET_DYN, no relocations) for Termux, whose exec wrapper rejects ET_EXEC.
+$(BUILD)/probe-pie: probe.c | $(BUILD)
+	$(CC) --target=aarch64-linux-gnu -O2 -ffreestanding -nostdlib -fno-stack-protector -fPIE -pie -fuse-ld=lld -Wall -Wextra -Wl,-z,norelro -Wl,--no-dynamic-linker $< -o $@
+
 # Linked high so the low 4 GiB stays free for a 32-bit guest.
 $(BUILD)/probe: probe.c | $(BUILD)
 	$(CC) --target=aarch64-linux-gnu $(COMMON) -Wl,--image-base=0x7f00000000 -Wl,-z,norelro $< -o $@
