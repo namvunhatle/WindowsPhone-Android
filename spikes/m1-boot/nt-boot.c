@@ -5,8 +5,8 @@
 // ntdll's own Nt* stubs, so nothing build specific is hard coded. A system call that is not
 // implemented stops the run with a report (name, number, arguments, caller), which is the to-do list.
 //
-//   nt-boot [-t] [-n max_insns] dir program.exe     dir holds ntdll.dll and the program
-//   -t traces every system call and its result
+//   nt-boot [-t] [-k] [-n max_insns] dir program.exe   dir holds ntdll.dll and the program
+//   -t traces every system call and its result; -k logs unimplemented ones and keeps going
 //
 // Exit codes: the NtTerminateProcess status & 0xff; 124 instruction limit; 125 unimplemented system
 // call; 126 loader error, fault or unsupported instruction.
@@ -63,7 +63,7 @@ struct kernel {
     size_t nsyms, capsyms;
     const char *svc_name[MAX_SVC];
     uint32_t heap_next;
-    int trace, exited, status;
+    int trace, keep_going, exited, status;
 };
 
 static kernel K;
@@ -355,11 +355,77 @@ static uint32_t sys_query_information_process(kernel *k)
         if (ret) wr32(ret, 24);
         return STATUS_SUCCESS;
     }
+    if (cls == 26 || cls == 34 || cls == 36) { // Wow64Information, ExecuteFlags, Cookie: one 32-bit value
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, cls == 26 ? 0 : cls == 34 ? 0x22 : 0x5a17c0de);
+        if (ret) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
     fprintf(stderr, "nt-boot: NtQueryInformationProcess class %u not handled\n", cls);
     return STATUS_INVALID_INFO_CLASS;
 }
 
+static void wr64(uint32_t a, uint64_t v) { wr32(a, (uint32_t)v); wr32(a + 4, (uint32_t)(v >> 32)); }
+
+// NtQueryPerformanceCounter(counter *, frequency *): 10 MHz counter from the host's monotonic clock.
+static uint32_t sys_query_performance_counter(kernel *k)
+{
+    struct timespec ts;
+
+    (void)k;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (!in_guest(arg(0), 8)) return STATUS_ACCESS_VIOLATION;
+    wr64(arg(0), (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100);
+    if (arg(1) && in_guest(arg(1), 8)) wr64(arg(1), 10000000ull);
+    return STATUS_SUCCESS;
+}
+
+// NtQuerySystemInformation(class, buffer, length, return length *)
+static uint32_t sys_query_system_information(kernel *k)
+{
+    uint32_t cls = arg(0), buf = arg(1), len = arg(2), ret = arg(3), need = 0;
+
+    (void)k;
+    switch (cls) {
+    case 0: // SystemBasicInformation
+        need = 44;
+        if (len >= need && in_guest(buf, need)) {
+            memset(K.cpu.mem + buf, 0, need);
+            wr32(buf + 4, 156250);       // TimerResolution
+            wr32(buf + 8, 4096);         // PageSize
+            wr32(buf + 12, 0x80000);     // NumberOfPhysicalPages
+            wr32(buf + 16, 1);           // LowestPhysicalPageNumber
+            wr32(buf + 20, 0x80000);     // HighestPhysicalPageNumber
+            wr32(buf + 24, 0x10000);     // AllocationGranularity
+            wr32(buf + 28, 0x10000);     // MinimumUserModeAddress
+            wr32(buf + 32, 0x7ffeffff);  // MaximumUserModeAddress
+            wr32(buf + 36, 1);           // ActiveProcessorsAffinityMask
+            K.cpu.mem[buf + 40] = 1;     // NumberOfProcessors
+        }
+        break;
+    case 1: // SystemProcessorInformation
+        need = 12;
+        if (len >= need && in_guest(buf, need)) {
+            memset(K.cpu.mem + buf, 0, need);
+            wr16(buf, 5);                // ARM
+            wr16(buf + 2, 0x0f);         // level
+        }
+        break;
+    case 0x32: // SystemRangeStart
+        need = 4;
+        if (len >= need && in_guest(buf, need)) wr32(buf, 0x80000000u);
+        break;
+    default:
+        fprintf(stderr, "nt-boot: NtQuerySystemInformation class %#x not handled\n", cls);
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if (ret && in_guest(ret, 4)) wr32(ret, need);
+    return len < need ? 0xC0000004u : STATUS_SUCCESS;
+}
+
 static const svc_impl impls[] = {
+    { "NtQueryPerformanceCounter", sys_query_performance_counter },
+    { "NtQuerySystemInformation", sys_query_system_information },
     { "NtClose", sys_close },
     { "NtTerminateProcess", sys_terminate_process },
     { "NtContinue", sys_continue },
@@ -405,6 +471,12 @@ static int do_syscall(void)
                     result == 0xfffffffeu ? K.cpu.r[0] : result);
         return 0;
     }
+    if (K.keep_going) {
+        fprintf(stderr, "unimplemented %-30s (%#x %#x %#x %#x | %#x %#x) caller %s\n", name ? name : "?", a[0], a[1], a[2], a[3], a[4], a[5],
+                symbolize(K.cpu.r[14], caller, sizeof caller));
+        K.cpu.r[0] = STATUS_NOT_IMPLEMENTED;
+        return 0;
+    }
     report("UNIMPLEMENTED SYSTEM CALL");
     fprintf(stderr, "  service %#x %s\n  args: %#x %#x %#x %#x | stack: %#x %#x %#x %#x\n  caller: %s\n", num, name ? name : "(unknown)",
             a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], symbolize(K.cpu.r[14], caller, sizeof caller));
@@ -423,11 +495,12 @@ int main(int argc, char **argv)
 
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "-t")) K.trace = 1;
+        else if (!strcmp(argv[ai], "-k")) K.keep_going = 1;
         else if (!strcmp(argv[ai], "-n") && ai + 1 < argc) limit = strtoull(argv[++ai], NULL, 0);
-        else return die("usage: nt-boot [-t] [-n max_insns] dir program.exe", NULL);
+        else return die("usage: nt-boot [-t] [-k] [-n max_insns] dir program.exe", NULL);
         ai++;
     }
-    if (argc - ai != 2) return die("usage: nt-boot [-t] [-n max_insns] dir program.exe", NULL);
+    if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-n max_insns] dir program.exe", NULL);
     K.dir = argv[ai];
 
     K.cpu.mem_size = GUEST_SIZE;
