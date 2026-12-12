@@ -673,6 +673,16 @@ static uint32_t event_state(unsigned set)
 static uint32_t sys_set_event(kernel *k) { (void)k; return event_state(1); }
 static uint32_t sys_reset_event(kernel *k) { (void)k; return event_state(0); }
 
+// NtSetInformationObject(handle, class, buffer, length): class 4 (handle flags: inherit, protect from close) and
+// class 5 (session information: the object becomes visible to the whole session) are accepted and need no state here.
+static uint32_t sys_set_information_object(kernel *k)
+{
+    (void)k;
+    if (!ob_from_handle(arg(0))) return STATUS_INVALID_HANDLE;
+    if (arg(1) != 4 && arg(1) != 5) return STATUS_INVALID_INFO_CLASS;
+    return STATUS_SUCCESS;
+}
+
 // NtQueryEvent(handle, class, buffer, length, return length *): class 0 EVENT_BASIC_INFORMATION {EventType (0 notification,
 // 1 synchronization), EventState}.
 static uint32_t sys_query_event(kernel *k)
@@ -3630,6 +3640,7 @@ static const svc_impl impls[] = {
     { "NtQueryLicenseValue", sys_status_object_name_not_found },
     { "NtSetEvent", sys_set_event },
     { "NtQueryEvent", sys_query_event },
+    { "NtSetInformationObject", sys_set_information_object },
     { "NtResetEvent", sys_reset_event },
     { "NtClearEvent", sys_reset_event },
     { "NtOpenFile", sys_open_file },

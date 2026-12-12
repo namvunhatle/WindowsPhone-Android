@@ -14,6 +14,7 @@ __declspec(dllimport) NTSTATUS NtQueryVirtualMemory(HANDLE process, void *addr, 
 __declspec(dllimport) NTSTATUS NtQuerySystemInformation(unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtOpenKey(HANDLE *h, unsigned access, void *oa);
 __declspec(dllimport) NTSTATUS NtQueryValueKey(HANDLE key, void *name, unsigned cls, void *buf, unsigned length, unsigned *return_length);
+__declspec(dllimport) NTSTATUS NtSetInformationObject(HANDLE h, unsigned cls, void *buf, unsigned length);
 __declspec(dllimport) NTSTATUS NtAdjustPrivilegesToken(HANDLE token, unsigned char disable_all, void *new_state, unsigned length,
                                                        void *previous, unsigned *return_length);
 
@@ -82,6 +83,10 @@ void app_main(void)
         ok = ok && NtOpenKey(&key, 0x20019, &oa) == 0 && key != 0;
         ok = ok && NtQueryValueKey(key, &vn, 2, kv, sizeof kv, &retlen) == 0 && kv[1] == 4 && kv[2] == 4 && kv[3] == 0x2a;
     }
+
+    // NtSetInformationObject: session information (class 5) on a real handle; a bad handle is rejected
+    ok = ok && NtSetInformationObject(ev, 5, 0, 0) == 0;
+    ok = ok && NtSetInformationObject((HANDLE)0x7777, 5, 0, 0) == (NTSTATUS)0xC0000008;
 
     NtTerminateProcess((HANDLE)-1, ok ? 42 : 1);
 }
