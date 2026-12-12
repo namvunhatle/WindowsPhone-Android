@@ -65,11 +65,14 @@ int hostfs_resolve(const char *root, const char *nt_path, char *out, size_t n, i
     char base[1024], rel[1024];
     struct stat st;
 
-    // Drive-relative path: strip the prefix, keep what is after "C:\".
+    // Drive-relative path: strip the prefix, keep what is after "C:\". A bare "C:\..." is what a process's
+    // own ImagePathName usually is (it has no \??\ prefix yet).
     if (starts_with_ci(p, "\\??\\", &rest) || starts_with_ci(p, "\\DosDevices\\", &rest)) {
         if (!((rest[0] == 'C' || rest[0] == 'c') && rest[1] == ':' && (rest[2] == '\\' || rest[2] == 0))) return -2;
         rest += 2;
         snprintf(rel, sizeof rel, "%s", rest);
+    } else if ((p[0] == 'C' || p[0] == 'c') && p[1] == ':' && (p[2] == '\\' || p[2] == 0)) {
+        snprintf(rel, sizeof rel, "%s", p + 2);
     } else if (starts_with_ci(p, "\\SystemRoot", &rest) && (*rest == '\\' || !*rest)) {
         snprintf(rel, sizeof rel, "\\Windows%s", rest);
     } else if (starts_with_ci(p, "\\Device\\HarddiskVolume", &rest)) {
