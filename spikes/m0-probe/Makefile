@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Needs clang and lld. `make test` additionally needs qemu-user-static.
+# Needs clang and lld. `make test` additionally needs qemu-user (or qemu-user-static).
 CC      = clang
 BUILD   := build
+QEMU_ARM     = $(shell command -v qemu-arm-static || command -v qemu-arm)
+QEMU_AARCH64 = $(shell command -v qemu-aarch64-static || command -v qemu-aarch64)
 COMMON  := -O2 -ffreestanding -nostdlib -static -fno-stack-protector -fno-pic -fuse-ld=lld -Wall -Wextra
 
 all: $(BUILD)/probe $(BUILD)/hello-armv7
@@ -18,8 +20,8 @@ $(BUILD):
 
 # Host-side check that both binaries build and behave; seccomp/ptrace results under qemu are meaningless.
 test: all
-	qemu-arm-static $(BUILD)/hello-armv7; test $$? -eq 42
-	qemu-aarch64-static $(BUILD)/probe $(BUILD)/hello-armv7 > $(BUILD)/out.txt
+	$(QEMU_ARM) $(BUILD)/hello-armv7; test $$? -eq 42
+	$(QEMU_AARCH64) $(BUILD)/probe $(BUILD)/hello-armv7 > $(BUILD)/out.txt
 	cat $(BUILD)/out.txt
 	grep -q '^probe.done=1$$' $(BUILD)/out.txt
 

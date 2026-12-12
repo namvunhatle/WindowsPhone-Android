@@ -3,7 +3,7 @@
 Reports what a device offers to a Windows-on-Android runtime: CPU features, AArch32 support, `seccomp` and `ptrace` capabilities, JIT memory rules, and low-address-space availability. Part of [M0.1](../../docs/plan.md#m0--feasibility-spike).
 
 ```bash
-make test        # host build + sanity run under qemu-user-static
+make test        # host build + sanity run under qemu-user
 ./run.sh         # build, run on the connected device over adb, save results/<model>.txt
 ```
 
