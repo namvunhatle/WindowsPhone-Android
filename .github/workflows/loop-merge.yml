@@ -1,0 +1,48 @@
+name: loop-merge
+
+# The M1 loop adds the `loop:merge` label to the integration PR when a milestone is ready. This
+# workflow waits for the required checks and squash-merges. Remove the label before the checks
+# finish to cancel the merge; the loop itself never merges to main.
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+jobs:
+  merge:
+    if: |
+      github.event.label.name == 'loop:merge' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Wait for the required checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "PR #$PR labeled loop:merge; waiting for the required checks."
+          gh pr checks "$PR" --required --watch --interval 15
+
+      - name: Squash-merge unless the label was removed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          labels="$(gh pr view "$PR" --json labels --jq '.labels[].name')"
+          if ! grep -qx 'loop:merge' <<<"$labels"; then
+            echo "loop:merge was removed; not merging."
+            exit 0
+          fi
+          gh pr merge "$PR" --squash
