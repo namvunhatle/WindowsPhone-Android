@@ -15,6 +15,13 @@ STUB(NtTerminateThread, 9)
 STUB(NtDelayExecution, 10)
 STUB(NtAlertThreadByThreadId, 11)
 STUB(NtWaitForAlertByThreadId, 12)
+STUB(NtAlpcCreatePort, 13)
+STUB(NtAlpcConnectPort, 14)
+STUB(NtAlpcSendWaitReceivePort, 15)
+STUB(NtAlpcAcceptConnectPort, 16)
+STUB(NtAlpcSetInformation, 17)
+STUB(NtCreateIoCompletion, 18)
+STUB(NtRemoveIoCompletion, 19)
 
 // LdrInitializeThunk(context): the real one finishes with NtContinue(context).
 STUB(LdrInitializeThunk, 2)

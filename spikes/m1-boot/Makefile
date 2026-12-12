@@ -30,7 +30,7 @@ clean:
 
 # Test against a fake ntdll built here (needs clang and lld-link); real firmware is never used in CI.
 CLANG := clang
-CL    := --target=thumbv7-windows-msvc -O1 -ffreestanding -fno-stack-protector -Wall -Wextra
+CL    := --target=thumbv7-windows-msvc -mfpu=none -O1 -ffreestanding -fno-stack-protector -Wall -Wextra
 LINK  := lld-link /machine:arm /nodefaultlib /subsystem:console
 build/test/%.obj: test/%.c
 	mkdir -p build/test
@@ -43,13 +43,16 @@ build/test/app.exe: build/test/app_fake.obj build/test/ntdll.dll
 build/test/threads.exe: build/test/app_threads.obj build/test/ntdll.dll
 	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_threads.obj build/test/ntdll.lib
 
+build/test/alpc.exe: build/test/app_alpc.obj build/test/ntdll.dll
+	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_alpc.obj build/test/ntdll.lib
+
 build/test/app_unimpl.obj: test/app_fake.c
 	mkdir -p build/test
 	$(CLANG) $(CL) -DUNIMPL -c $< -o $@
 build/test/unimpl.exe: build/test/app_unimpl.obj build/test/ntdll.dll
 	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_unimpl.obj build/test/ntdll.lib
 
-test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime-test build/test/app.exe build/test/unimpl.exe build/test/threads.exe
+test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime-test build/test/app.exe build/test/unimpl.exe build/test/threads.exe build/test/alpc.exe
 	build/hive-test
 	build/hostfs-test
 	build/ioq-test
@@ -59,6 +62,8 @@ test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime
 	@echo "ok: an unimplemented system call stops with a report"
 	build/nt-boot build/test threads.exe 2> build/test/threads.txt; test $$? -eq 42 || { cat build/test/threads.txt; false; }
 	@echo "ok: threads, waits, alerts and sleeps schedule correctly"
+	build/nt-boot build/test alpc.exe 2> build/test/alpc.txt; test $$? -eq 42 || { cat build/test/alpc.txt; false; }
+	@echo "ok: ALPC connect, accept, request and reply work between two threads"
 	build/nt-boot build/test app.exe; test $$? -eq 42
 	@echo "ok: nt-boot ran the test program through the fake ntdll"
 .PHONY: test

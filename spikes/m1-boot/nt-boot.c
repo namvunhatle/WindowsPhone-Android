@@ -616,7 +616,6 @@ static uint32_t sys_create_symbolic_link_object(kernel *k)
 }
 
 static uint32_t sys_create_object(kernel *k) { (void)k; return ob_create(2, OB_OTHER, "NtCreate*"); }
-static uint32_t sys_alpc_create_port(kernel *k) { (void)k; return ob_create(1, OB_PORT, "NtAlpcCreatePort"); }
 
 // Trace aid (-t): print an ALPC message, collapsing a repeat of the previous line into a count.
 static void alpc_dump(const char *what, uint32_t msg, uint32_t flags)
@@ -642,45 +641,6 @@ static void alpc_dump(const char *what, uint32_t msg, uint32_t flags)
     repeats = 0;
     snprintf(last, sizeof last, "%s", line);
     fprintf(stderr, "nt-boot: ALPC %s\n", line);
-}
-
-// NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length,
-// receive attrs, timeout): messages are accepted and dropped. Nothing is delivered back yet, so a caller
-// that blocks for a reply will need a real port queue.
-static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
-{
-    uint32_t port = arg(0), buflen = arg(5);
-    object *o = ob_from_handle(port);
-
-    (void)k;
-    if (!o || o->type != OB_PORT) return STATUS_INVALID_HANDLE;
-    alpc_dump(arg(2) ? "send" : "receive", arg(2), arg(1));
-    if (buflen && in_guest(buflen, 4)) wr32(buflen, 0);
-    return STATUS_SUCCESS;
-}
-
-// NtAlpcConnectPort(handle *, UNICODE_STRING *name, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, flags,
-// server sid, PORT_MESSAGE *connection message, ULONG *buffer length, out attrs, in attrs, timeout *).
-// Minimal: a client port handle to an existing server port, and success at once. The server is not woken
-// with the connection message yet (smss will need that for the real handshake).
-static uint32_t sys_alpc_connect_port(kernel *k)
-{
-    uint32_t ph = arg(0), name = arg(1), msg = arg(6), buflen = arg(7), st;
-    char path[192];
-    int server, o;
-
-    (void)k;
-    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
-    ustr_read(name, path, sizeof path);
-    server = ob_find(path);
-    fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
-    alpc_dump("connect", msg, arg(4));
-    if (server < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
-    if (objs[server].type != OB_PORT) return 0xC0000024u;                 // STATUS_OBJECT_TYPE_MISMATCH
-    if ((o = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
-    if ((st = put_handle(ph, o))) return st;
-    if (msg && in_guest(msg, 4) && buflen && in_guest(buflen, 4)) wr32(buflen, rd16(msg + 2)); // PORT_MESSAGE.TotalLength
-    return STATUS_SUCCESS;
 }
 
 // NtSetEvent / NtResetEvent / NtClearEvent (handle, previous state *)
@@ -2137,7 +2097,7 @@ static uint32_t sys_hard_error(kernel *k)
 #define MAX_WORKERS 8
 
 enum { TS_FREE, TS_READY, TS_RUNNING, TS_BLOCKED, TS_SUSPENDED, TS_DEAD };
-enum { WK_NONE, WK_ALERT, WK_OBJECTS, WK_PORT, WK_FACTORY, WK_SLEEP };
+enum { WK_NONE, WK_ALERT, WK_OBJECTS, WK_PORT, WK_FACTORY, WK_SLEEP, WK_ALPC, WK_CONNECT };
 
 typedef struct {
     int state, wait;            // TS_*, WK_*
@@ -2148,7 +2108,7 @@ typedef struct {
     uint64_t deadline;          // virtual ns, NT_FOREVER = none
     int nwait, wait_obj[MAX_WAIT], wait_all;
     int port;                   // WK_PORT, WK_FACTORY: the completion port object
-    uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*
+    uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*; WK_ALPC message*, length*, request id (0: any); WK_CONNECT message*, length*
     int obj;                    // the thread's own object
     int fac, fresh;             // worker thread of this factory; has not asked for work yet
     uint32_t exit_status;
@@ -2817,12 +2777,281 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
     return take_packet(&objs[facs[fi].port], WK_FACTORY, arg(1), arg(3), arg(4), 0);
 }
 
+// -- ALPC --
+// A connection port (kind 1) is created by the server. A client connect makes a pair of communication ports (the
+// client's, kind 3, and the server's, kind 2) and queues a connection request on the connection port; the server
+// receives it (a thread, or a completion packet when the port is associated with an IO completion port) and accepts
+// it, which wakes the client. Requests go to the peer's queue; a reply is handed to the thread waiting for that id.
+// Message data is copied at send time (up to ALPC_DATA bytes) and written into the receiver's buffer at receive time.
+#define ALPC_HDR 0x18                  // 32-bit PORT_MESSAGE
+#define ALPC_DATA 320
+#define ALPC_QMAX 16
+#define ALPC_CONNECTION_REQUEST 10
+#define ALPC_REQUEST 1
+#define ALPC_REPLY 2
+#define ALPC_SYNC_REQUEST 0x20000
+typedef struct { uint16_t type, len; uint32_t pid, tid, id; int from; uint8_t data[ALPC_DATA]; } amsg;
+typedef struct {
+    int kind;                          // 0 not a port, 1 connection, 2 server communication, 3 client communication
+    int peer;                          // communication ports: the other end
+    int comp;                          // associated IO completion port object, -1 none
+    uint32_t key;                      // its completion key
+    amsg q[ALPC_QMAX];
+    unsigned head, n;
+} alpcp;
+static alpcp ap[MAX_OBJECTS];
+static uint32_t alpc_msgid;
+static struct { uint32_t id; int client; } alpc_pend[32];
+
+static void alpc_new(int o, int kind) { memset(&ap[o], 0, sizeof ap[o]); ap[o].kind = kind; ap[o].peer = -1; ap[o].comp = -1; }
+static uint8_t *thread_mem(int i) { return i == cur ? K.cpu.mem : thr[i].cpu.mem; }
+
+// Write message m into thread i's buffer `buf` (length in `lenp`). 0 or STATUS_BUFFER_TOO_SMALL.
+static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, const amsg *m)
+{
+    uint8_t *mem = thread_mem(i);
+    uint32_t total = ALPC_HDR + m->len, cap;
+
+    if (!buf || buf + total > GUEST_SIZE) return 0xC0000005u;
+    if (lenp && lenp + 4 <= GUEST_SIZE) {
+        memcpy(&cap, mem + lenp, 4);
+        if (cap && cap < total) return 0xC0000023u;
+        memcpy(mem + lenp, &total, 4);
+    }
+    memset(mem + buf, 0, ALPC_HDR);
+    memcpy(mem + buf, &m->len, 2);
+    { uint16_t t16 = (uint16_t)total; memcpy(mem + buf + 2, &t16, 2); }
+    memcpy(mem + buf + 4, &m->type, 2);
+    memcpy(mem + buf + 8, &m->pid, 4);
+    memcpy(mem + buf + 12, &m->tid, 4);
+    memcpy(mem + buf + 16, &m->id, 4);
+    memcpy(mem + buf + ALPC_HDR, m->data, m->len);
+    return 0;
+}
+
+// Read the message at guest address msg into m.
+static void alpc_read(uint32_t msg, amsg *m)
+{
+    memset(m, 0, sizeof *m);
+    m->len = rd16(msg);
+    if (m->len > ALPC_DATA) m->len = ALPC_DATA;
+    if (in_guest(msg + ALPC_HDR, m->len)) memcpy(m->data, K.cpu.mem + msg + ALPC_HDR, m->len);
+    m->id = rd32(msg + 0x10);
+    m->pid = procs[curproc].pid;
+    m->tid = rd32(K.cpu.tpidrurw + 0x24);
+    m->from = -1;
+}
+
+// A blocked thread waiting on port po (id 0: any message, else the reply to that request).
+static int alpc_waiter(int po, uint32_t id)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_ALPC && thr[i].port == po && (thr[i].out[2] == 0 || thr[i].out[2] == id)) return i;
+    return -1;
+}
+
+static void alpc_to_waiter(int i, const amsg *m)
+{
+    wake(i, alpc_deliver(i, thr[i].out[0], thr[i].out[1], m));
+}
+
+// Queue a message on port po: a waiting receiver gets it at once, otherwise it waits in the queue and the port's
+// completion port (if any) gets a packet.
+static void alpc_post(int po, const amsg *m)
+{
+    alpcp *a = &ap[po];
+    int i = alpc_waiter(po, m->type == ALPC_REPLY ? m->id : 0);
+
+    if (i >= 0) { alpc_to_waiter(i, m); return; }
+    if (a->n == ALPC_QMAX) return;
+    a->q[(a->head + a->n++) % ALPC_QMAX] = *m;
+    if (a->comp >= 0 && objs[a->comp].q) {
+        ioq_packet pk = { a->key, 0, 0, 0 };
+
+        ioq_push(objs[a->comp].q, pk);
+        port_pump(a->comp);
+    }
+}
+
+static int alpc_pop(int po, amsg *m)
+{
+    alpcp *a = &ap[po];
+
+    if (!a->n) return 0;
+    *m = a->q[a->head];
+    a->head = (a->head + 1) % ALPC_QMAX;
+    a->n--;
+    return 1;
+}
+
+// NtAlpcCreatePort(handle *, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *)
+static uint32_t sys_alpc_create_port(kernel *k)
+{
+    uint32_t st = ob_create(1, OB_PORT, "NtAlpcCreatePort");
+    object *o = created_object(st);
+
+    (void)k;
+    if (o && ap[o - objs].kind == 0) alpc_new((int)(o - objs), 1);
+    return st;
+}
+
+// NtAlpcSetInformation(port, class, info, length): class 2 associates the port with an IO completion port
+// (ALPC_PORT_ASSOCIATE_COMPLETION_PORT: key, completion port handle). Other classes are accepted and ignored.
+static uint32_t sys_alpc_set_information(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t info = arg(2);
+
+    (void)k;
+    if (!o || o->type != OB_PORT) return STATUS_INVALID_HANDLE;
+    if (arg(1) == 2 && arg(3) >= 8 && in_guest(info, 8)) {
+        object *c = ob_from_handle(rd32(info + 4));
+
+        if (!c || c->type != OB_IOPORT) return STATUS_INVALID_HANDLE;
+        ap[o - objs].comp = (int)(c - objs);
+        ap[o - objs].key = rd32(info);
+        fprintf(stderr, "nt-boot: ALPC port %d completes to IO completion port %d (key %#x)\n", (int)(o - objs), ap[o - objs].comp, ap[o - objs].key);
+    }
+    return STATUS_SUCCESS;
+}
+
+// NtAlpcConnectPort(handle *, UNICODE_STRING *name, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, flags,
+// server sid, PORT_MESSAGE *connection message, ULONG *buffer length, out attrs, in attrs, timeout *).
+// Queues the connection request and blocks until the server accepts or refuses it.
+static uint32_t sys_alpc_connect_port(kernel *k)
+{
+    uint32_t ph = arg(0), name = arg(1), msg = arg(6), st;
+    char path[192];
+    int server, c;
+    amsg m;
+    thread *t = &thr[cur];
+
+    (void)k;
+    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
+    ustr_read(name, path, sizeof path);
+    server = ob_find(path);
+    fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
+    alpc_dump("connect", msg, arg(4));
+    if (server < 0 || ap[server].kind != 1) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+    alpc_new(c, 3);
+    if ((st = put_handle(ph, c))) return st;
+    if (msg && in_guest(msg, ALPC_HDR)) alpc_read(msg, &m); else { memset(&m, 0, sizeof m); m.pid = procs[curproc].pid; m.tid = rd32(K.cpu.tpidrurw + 0x24); }
+    m.type = ALPC_CONNECTION_REQUEST;
+    m.id = ++alpc_msgid;
+    m.from = c;
+    for (unsigned i = 0; i < 32; i++) if (!alpc_pend[i].id) { alpc_pend[i].id = m.id; alpc_pend[i].client = c; break; }
+    t->deadline = deadline_from(arg(10));
+    t->state = TS_BLOCKED;
+    t->wait = WK_CONNECT;
+    t->port = c;
+    t->out[0] = msg; t->out[1] = arg(7); t->out[2] = 0;
+    alpc_post(server, &m);
+    return SVC_BLOCKED;
+}
+
+// NtAlpcAcceptConnectPort(handle *, connection port, flags, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, context,
+// PORT_MESSAGE *connection request (also the reply), message attrs, accept).
+static uint32_t sys_alpc_accept_connect_port(kernel *k)
+{
+    object *cp = ob_from_handle(arg(1));
+    uint32_t reqmsg = arg(6), st;
+    int client = -1, sp, ci = -1;
+    uint32_t id = reqmsg && in_guest(reqmsg, ALPC_HDR) ? rd32(reqmsg + 0x10) : 0;
+
+    (void)k;
+    if (!cp || cp->type != OB_PORT || ap[cp - objs].kind != 1) return STATUS_INVALID_HANDLE;
+    for (unsigned i = 0; i < 32; i++) if (id && alpc_pend[i].id == id) { client = alpc_pend[i].client; alpc_pend[i].id = 0; break; }
+    if (client < 0) return 0xC000000Du;                                  // STATUS_INVALID_PARAMETER
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_CONNECT && thr[i].port == client) { ci = i; break; }
+    if (arg(8) & 0xff) {
+        amsg reply;
+
+        if ((sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+        alpc_new(sp, 2);
+        ap[sp].peer = client;
+        ap[client].peer = sp;
+        ap[sp].comp = ap[cp - objs].comp;                                // communication ports report to the same completion port
+        ap[sp].key = ap[cp - objs].key;
+        if ((st = put_handle(arg(0), sp))) return st;
+        fprintf(stderr, "nt-boot: ALPC accepted connection %u: server port %d, client port %d\n", id, sp, client);
+        if (ci >= 0) {
+            alpc_read(reqmsg, &reply);
+            reply.type = 0;
+            alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], &reply);    // the reply data returns in the client's connection message
+            wake(ci, STATUS_SUCCESS);
+        }
+    } else {
+        fprintf(stderr, "nt-boot: ALPC refused connection %u\n", id);
+        if (ci >= 0) wake(ci, 0xC0000041u);                              // STATUS_PORT_CONNECTION_REFUSED
+    }
+    return STATUS_SUCCESS;
+}
+
+// NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length, receive attrs, timeout).
+// A send on a client port is a request (ALPC_SYNC_REQUEST: wait for its reply); on a server port it is a reply.
+// A receive message takes the next queued message or blocks.
+static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t flags = arg(1), send = arg(2), recv = arg(4), lenp = arg(5);
+    thread *t = &thr[cur];
+    int po;
+    amsg m;
+
+    (void)k;
+    if (!o || o->type != OB_PORT || !ap[o - objs].kind) return STATUS_INVALID_HANDLE;
+    po = (int)(o - objs);
+    alpc_dump(send ? "send" : "receive", send, flags);
+    if (send && in_guest(send, ALPC_HDR)) {
+        alpc_read(send, &m);
+        if (ap[po].kind == 3) {                                          // request from a client
+            m.type = ALPC_REQUEST;
+            m.id = ++alpc_msgid;
+            m.from = po;
+            wr32(send + 0x10, m.id);
+            if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
+            alpc_post(ap[po].peer, &m);
+            if (flags & ALPC_SYNC_REQUEST) {
+                t->deadline = deadline_from(arg(7));
+                t->state = TS_BLOCKED;
+                t->wait = WK_ALPC;
+                t->port = po;
+                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id;
+                return SVC_BLOCKED;
+            }
+        } else if (ap[po].kind == 2) {                                   // reply from the server
+            m.type = ALPC_REPLY;
+            if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
+            alpc_post(ap[po].peer, &m);
+        }
+    }
+    if (recv) {
+        uint32_t st;
+
+        if (alpc_pop(po, &m)) {
+            if ((st = alpc_deliver(cur, recv, lenp, &m))) return st;
+            return STATUS_SUCCESS;
+        }
+        t->deadline = deadline_from(arg(7));
+        if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; return STATUS_TIMEOUT; }
+        t->state = TS_BLOCKED;
+        t->wait = WK_ALPC;
+        t->port = po;
+        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0;
+        return SVC_BLOCKED;
+    }
+    return STATUS_SUCCESS;
+}
+
 // -- the scheduler --
 
 static int deadlock(void)
 {
     static const char *states[] = { "free", "ready", "running", "blocked", "suspended", "dead" };
-    static const char *kinds[] = { "-", "NtWaitForAlertByThreadId", "wait on objects", "NtRemoveIoCompletion", "NtWaitForWorkViaWorkerFactory", "NtDelayExecution" };
+    static const char *kinds[] = { "-", "NtWaitForAlertByThreadId", "wait on objects", "NtRemoveIoCompletion", "NtWaitForWorkViaWorkerFactory", "NtDelayExecution",
+                                  "NtAlpcSendWaitReceivePort", "NtAlpcConnectPort" };
 
     fprintf(stderr, "nt-boot: ALL THREADS ARE BLOCKED and no timeout is pending: nothing can wake them (deadlock, or the program is idle)\n");
     for (int i = 0; i < MAX_THREADS; i++) {
@@ -2960,7 +3189,8 @@ static const svc_impl impls[] = {
     { "NtCreateSection", sys_create_section },
     { "NtDuplicateObject", sys_duplicate_object },
     { "NtQueryDirectoryObject", sys_query_directory_object },
-    { "NtAlpcSetInformation", sys_ok },
+    { "NtAlpcSetInformation", sys_alpc_set_information },
+    { "NtAlpcAcceptConnectPort", sys_alpc_accept_connect_port },
     { "NtMapViewOfSection", sys_map_view_of_section },
     { "NtUnmapViewOfSection", sys_ok },
     { "NtMakeTemporaryObject", sys_ok },
