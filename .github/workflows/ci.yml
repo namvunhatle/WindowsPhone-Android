@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Install spike build tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld qemu-user-static
       - name: Run scripts/ci.sh
         run: |
           if [ ! -x scripts/ci.sh ]; then
