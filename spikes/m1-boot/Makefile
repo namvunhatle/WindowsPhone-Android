@@ -4,9 +4,17 @@ CC ?= cc
 TR := ../m0-translator
 PE := ../m0-pe
 
-build/nt-boot: nt-boot.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h
+build/nt-boot: nt-boot.c hive.c hive.h hostfs.c hostfs.h $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h
 	mkdir -p build
-	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-boot.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-boot.c hive.c hostfs.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+
+build/hive-test: test/hive_test.c hive.c hive.h
+	mkdir -p build
+	$(CC) -O1 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow test/hive_test.c hive.c -o $@
+
+build/hostfs-test: test/hostfs_test.c hostfs.c hostfs.h
+	mkdir -p build
+	$(CC) -O1 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow test/hostfs_test.c hostfs.c -o $@
 
 clean:
 	rm -rf build
@@ -30,7 +38,9 @@ build/test/app_unimpl.obj: test/app_fake.c
 build/test/unimpl.exe: build/test/app_unimpl.obj build/test/ntdll.dll
 	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_unimpl.obj build/test/ntdll.lib
 
-test: build/nt-boot build/test/app.exe build/test/unimpl.exe
+test: build/nt-boot build/hive-test build/hostfs-test build/test/app.exe build/test/unimpl.exe
+	build/hive-test
+	build/hostfs-test
 	build/nt-boot build/test unimpl.exe 2> build/test/err.txt; test $$? -eq 125
 	grep -q 'UNIMPLEMENTED SYSTEM CALL' build/test/err.txt && grep -q 'NtDisplayString' build/test/err.txt
 	@echo "ok: an unimplemented system call stops with a report"
