@@ -25,11 +25,25 @@ build/nt-run [-s] build/hello-nt.exe
 
 ## On a phone
 
+Two ways. Both need the guest images from `make test` (`build/hello-nt.exe`, `build/ntdll.dll`) and `bench-guest` from `make -C ../m0-translator build/bench-guest`.
+
+**Termux** (the app context, the one that matters): Termux starts executables through the Android linker, so a static glibc build fails there (`Could not find a PHDR`). Build with Termux's own clang. Copy `spikes/m0-nt`, `spikes/m0-translator` and `spikes/m0-pe` to the phone, plus the three guest images into one folder, then:
+
 ```bash
-make phone                                # static-pie aarch64 runners + guest images in build/aarch64 (needs aarch64-linux-gnu-gcc)
-adb push build/aarch64 /data/local/tmp/m0-nt
-adb shell 'cd /data/local/tmp/m0-nt && chmod 755 nt-run m0-run && ./nt-run hello-nt.exe; echo exit=$?'
-adb shell 'cd /data/local/tmp/m0-nt && ./m0-run -s bench-guest'   # interpreter speed (MIPS)
+pkg install -y clang
+cd spikes/m0-nt
+clang -O2 -D_GNU_SOURCE -I../m0-translator -I../m0-pe nt-run.c ../m0-translator/decode.c ../m0-translator/exec.c ../m0-pe/pe.c -o ~/aarch64/nt-run
+clang -O2 -I../m0-translator ../m0-translator/m0-run.c ../m0-translator/decode.c ../m0-translator/exec.c -o ~/aarch64/m0-run
+cd ~/aarch64 && ./nt-run hello-nt.exe; echo exit=$?    # hello from NT, exit=42
+./m0-run -s bench-guest                                 # prints insns, seconds, MIPS
 ```
 
-Expected: `hello from NT`, `exit=42`. In Termux, copy the folder to `~` and run the same commands (static-pie is accepted there).
+**adb shell** (shell context): `make phone` builds static-pie aarch64 runners and collects the guest images in `build/aarch64` (needs `aarch64-linux-gnu-gcc`).
+
+```bash
+adb push build/aarch64 /data/local/tmp/m0-nt
+adb shell 'cd /data/local/tmp/m0-nt && chmod 755 nt-run m0-run && ./nt-run hello-nt.exe; echo exit=$?'
+adb shell 'cd /data/local/tmp/m0-nt && ./m0-run -s bench-guest'
+```
+
+Results on the Nothing Phone 3 are in [docs/m0-results.md](../../docs/m0-results.md).
