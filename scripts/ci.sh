@@ -11,6 +11,7 @@ scan() {
   local label="$1" pattern="$2" hits
   hits=$(grep -rInE "$pattern" . \
     --exclude-dir=.git \
+    --exclude=.git \
     --exclude-dir=node_modules \
     --exclude-dir=dist \
     --exclude=ci.sh 2>/dev/null || true)

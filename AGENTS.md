@@ -16,6 +16,17 @@
 
 Running the whole loop in a local session is allowed when a lot of iterations are expected, but it is not the default: the cloud session reads the report and does the editing.
 
+## Parallel work (worktrees and the worker)
+
+The master session plans, writes the brief and reviews; the worker (`ocgo-worker`, config in `.ocgo/`) executes one job at a time. A job done by the master uses a manual worktree; a worker run gets its own automatically.
+
+- **One job, one branch, one worktree.** Manual worktree: `git worktree add -b claude/<topic>-<timestamp> ../WindowsPhone-Android.wt/<topic> origin/main`. A worker run creates its own worktree and `worker/<name>` branch (or `--branch`). Never work in a checkout another session is using.
+- **Base is `origin/main`.** Fetch first. Pass `--base origin/main` to the worker; the default `HEAD` inherits unmerged work.
+- **One brief = one PR.** Push only the job's branch, open a draft PR, and let the maintainer squash-merge once `ci` and `pr-title` are green. Do not merge, tag or force-push.
+- **Update after a merge.** In the other branches: `git fetch origin && git merge origin/main` (not rebase; force-push is not available), resolve conflicts, push.
+- **Conflict rule.** `spikes/m1-boot/nt-boot.c` is the hot spot: one active branch edits it at a time. Parallel jobs go to disjoint files (`spikes/m0-*`, `scripts/`, `docs/`, `spikes/m1-boot/test/`).
+- **Clean up.** `git worktree remove <path>` once the branch merges; `git worktree list` shows the worker's run worktrees.
+
 ## Hard rules
 
 - Firmware, extracted DLLs/EXEs and registry hives stay on the maintainer's machine. Never commit them, upload them or put them in a cloud environment (`scripts/ci.sh` rejects them).
