@@ -62,8 +62,8 @@ static const decode_case decode_cases[] = {
     D("ldm r0!, {r1, r2}", 0xc806, 0, C_RN | C_LIST, .op = T_LDM, .len = 2, .rn = 0, .list = 6),
     D("bne #-4", 0xd1fe, 0, C_COND | C_IMM, .op = T_B, .len = 2, .cond = 1, .imm = (uint32_t)-4),
     D("svc #5", 0xdf05, 0, C_IMM, .op = T_SVC, .len = 2, .imm = 5),
+    D("udf #250", 0xdefa, 0, C_IMM, .op = T_UDF, .len = 2, .imm = 250),
     D("b #-8", 0xe7fc, 0, C_COND | C_IMM, .op = T_B, .len = 2, .cond = 14, .imm = (uint32_t)-8),
-    D("udf #1", 0xde01, 0, 0, .op = T_UNSUPPORTED, .len = 2),
     D("movw r0, #0x1234", 0xf241, 0x2034, C_RD | C_IMM, .op = T_MOV, .len = 4, .rd = 0, .imm = 0x1234),
     D("movt r0, #0xabcd", 0xf6ca, 0x30cd, C_RD | C_IMM, .op = T_MOVT, .len = 4, .rd = 0, .imm = 0xabcd),
     D("mov.w r0, #0xab00ab", 0xf04f, 0x10ab, C_RD | C_IMM | C_S, .op = T_MOV, .len = 4, .rd = 0, .imm = 0x00ab00ab, .s = S_NO),
@@ -329,6 +329,7 @@ static const exec_case exec_cases[] = {
   { "tbh [pc, r0, lsl #1]", .code = {0xe8df, 0xf010}, .ncode = 2, .steps = 1, .in = {{1, 0x1}}, .out = {{16, 0x144}}, .flags_out = "", .mem_in = {{0x104, 0x200005}}, },
   { "mov pc, r0", .code = {0x4687}, .ncode = 1, .steps = 1, .in = {{1, 0x301}}, .out = {{16, 0x300}}, .flags_out = "", },
   { "svc #5", .code = {0xdf05}, .ncode = 1, .steps = 1, .flags_out = "", .step = STEP_SVC, .svc = 5, },
+  { "udf #250", .code = {0xdefa}, .ncode = 1, .steps = 1, .flags_out = "", .step = STEP_UDF, .svc = 250, },
   { "nop; nop.w", .code = {0xbf00, 0xf3af, 0x8000}, .ncode = 3, .steps = 2, .flags_out = "", },
   { "dmb ish", .code = {0xf3bf, 0x8f5b}, .ncode = 2, .steps = 1, .flags_out = "", },
   { "ite eq; moveq r0, #1; movne r0, #2", .code = {0xbf0c, 0x2001, 0x2002}, .ncode = 3, .steps = 3, .flags_in = "Z", .out = {{1, 0x1}}, .flags_out = "Z", },
@@ -338,7 +339,6 @@ static const exec_case exec_cases[] = {
   { "it eq; addeq r0, r0, #1; adds r1, r1, #1", .code = {0xbf08, 0x1c40, 0x1c49}, .ncode = 3, .steps = 3, .in = {{1, 0x1}, {2, 0xffffffff}}, .flags_in = "Z", .out = {{1, 0x2}, {2, 0x0}}, .flags_out = "ZC", },
   { "it ne; movne r0, #7; movs r1, #0", .code = {0xbf18, 0x2007, 0x2100}, .ncode = 3, .steps = 3, .in = {{2, 0x3}}, .flags_in = "Z", .out = {{2, 0x0}}, .flags_out = "Z", },
   { "vadd.f32 s0, s1, s2", .code = {0xee30, 0x0a81}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
-  { "udf #1", .code = {0xde01}, .ncode = 1, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
   { "mrs r0, apsr", .code = {0xf3ef, 0x8000}, .ncode = 2, .steps = 1, .flags_in = "NC", .out = {{1, 0xa0000000}}, .flags_out = "NC", },
   { "msr apsr_nzcvq, r1", .code = {0xf381, 0x8800}, .ncode = 2, .steps = 1, .in = {{2, 0x50000000}}, .flags_out = "ZV", },
   { "vld1.8 {d0-d1}, [r1]!", .code = {0xf921, 0x0a0d}, .ncode = 2, .steps = 1, .in = {{2, 0x1000}}, .out = {{2, 0x1010}}, .flags_out = "", .mem_in = {{0x1000, 0x11223344}}, },
@@ -387,7 +387,7 @@ static void test_exec_case(const exec_case *t, uint8_t *mem)
     }
 
     memcpy(want, c.r, sizeof want);
-    want[15] = (t->step == STEP_OK || t->step == STEP_SVC || t->step == STEP_ARM_STATE) ? CODE_ADDR + 2u * (unsigned)t->ncode
+    want[15] = (t->step == STEP_OK || t->step == STEP_SVC || t->step == STEP_UDF || t->step == STEP_ARM_STATE) ? CODE_ADDR + 2u * (unsigned)t->ncode
                                                                                         : CODE_ADDR;
     for (int i = 0; i < 6 && t->out[i].r; i++) want[t->out[i].r - 1] = t->out[i].v;
 
@@ -400,7 +400,7 @@ static void test_exec_case(const exec_case *t, uint8_t *mem)
         memcpy(&v, mem + t->mem_out[i].a, 4);
         CHECK(v == t->mem_out[i].v, "%s: mem[0x%x] = 0x%x, want 0x%x", t->text, t->mem_out[i].a, v, t->mem_out[i].v);
     }
-    if (t->step == STEP_SVC) CHECK(c.svc_imm == t->svc, "%s: svc #%u, want #%u", t->text, c.svc_imm, t->svc);
+    if (t->step == STEP_SVC || t->step == STEP_UDF) CHECK(c.svc_imm == t->svc, "%s: svc #%u, want #%u", t->text, c.svc_imm, t->svc);
     if (t->step == STEP_MEM_FAULT) CHECK(c.fault_addr == t->fault, "%s: fault 0x%x, want 0x%x", t->text, c.fault_addr, t->fault);
 }
 
