@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose a new capability.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep secrets and personal information out of this issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: What and why
+      description: The capability, the problem it solves, and who benefits.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: How do we know it's done
+      description: Measurable acceptance criteria. Say how it will be verified (CI, manual test, benchmark).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, including not doing it at all. Optional.
+    validations:
+      required: false

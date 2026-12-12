@@ -13,7 +13,7 @@ iDroid chạy được vì iOS và Android **cùng arm64**: chỉ cần thay ker
 
 | | A. NT personality (kiểu iDroid) — **đề xuất** | B. Full-system emulation (QEMU/TCG) |
 | --- | --- | --- |
-| Tốc độ | Gần native (nếu có AArch32) | Chậm (TCG) hoặc cần KVM (không có trên app thường) |
+| Tốc độ | Phụ thuộc translator ARM32 (Nothing Phone 3 không có AArch32) | Chậm (TCG) hoặc cần KVM (không có trên app thường) |
 | Độ khó | Rất cao (viết lại NT) | Thấp hơn về kernel, nhưng cần board/driver W10M boot được |
 | Không root | Có | Có (nhưng chậm) |
 
@@ -21,11 +21,15 @@ Chọn **A**, giữ **B** làm đường kiểm chứng (so sánh hành vi với
 
 ## Lộ trình
 
-- **M0 — Spike (gate quyết định)**
-  - Kiểm tra AArch32 EL0 trên thiết bị mục tiêu (`/proc/cpuinfo`, chạy thử binary armv7 tĩnh).
-  - Parser PE/COFF ARM Thumb-2 + loader tối thiểu.
-  - Chạy 1 exe ARM32 "hello" tự build với `ntdll.dll` thật từ firmware, bắt `svc #0`, hiện thực `NtWriteFile`/`NtTerminateProcess`.
-  - Nếu M0 không qua → chuyển phương án B hoặc dừng.
+- **M0 — Spike trên Nothing Phone 3 (gate quyết định)**
+  Máy mục tiêu: Snapdragon 8s Gen 4 (Cortex-X4 + A720 + A520, Armv9.2), Adreno 825, Android 15 (kernel 6.6).
+  Các core Armv9 này **không có AArch32 ở EL0** (cần xác nhận trên máy), nên **bắt buộc có translator ARM32 → arm64**; không có đường native.
+  1. **M0.1 — Xác nhận môi trường** (`spikes/m0-probe`): đọc `/proc/cpuinfo`, thử chạy binary armv7 tĩnh (kỳ vọng: `Exec format error`), kiểm tra `seccomp` (user-notif / `SECCOMP_RET_TRAP`), `mmap` PROT_EXEC trong app sandbox, giới hạn phantom process. Kết quả ghi vào `docs/m0-results.md`.
+  2. **M0.2 — Translator tối thiểu** (`spikes/m0-translator`): interpreter ARM/Thumb-2 (integer, branch, load/store, `svc`) chạy một ELF armv7 tĩnh "hello"; đo tốc độ. Chưa cần JIT.
+  3. **M0.3 — PE loader**: parse PE/COFF ARMNT (Thumb-2), map section, xử lý relocation + import; nạp `ntdll.dll` thật từ firmware do người dùng cung cấp.
+  4. **M0.4 — Syscall đầu tiên**: translator bắt `svc` kiểu NT, `ntkernel` trả lời `NtWriteFile` / `NtTerminateProcess`; chạy một exe ARM32 tự build in ra chuỗi.
+  - **Tiêu chí qua cổng**: M0.4 chạy được trên Nothing Phone 3 và interpreter đủ nhanh (ước lượng ≥ 50–100× chậm hơn native là chấp nhận được cho giai đoạn đầu; mục tiêu cuối là JIT ≤ 3–5×). Nếu không → chuyển phương án B hoặc dừng.
+  - **Rủi ro chính**: hiệu năng translator (shell XAML/Composition nặng), JIT bị hạn chế bởi W^X/SELinux của app (cần kiểm tra ở M0.1), MTE/PAC bật mặc định trên Armv9.
 - **M1 — Console userland**: `smss`, `cmd.exe` chạy được; object manager, handle table, section/VM, file system map vào thư mục app.
 - **M2 — Services**: registry hive, ALPC, `csrss`, `wininit`, `services.exe`.
 - **M3 — Graphics/Input**: framebuffer + `win32k` tối thiểu, touch → input, audio.
@@ -34,6 +38,6 @@ Chọn **A**, giữ **B** làm đường kiểm chứng (so sánh hành vi với
 
 ## Việc cần quyết định sớm
 
-1. License của repo.
-2. Thiết bị mục tiêu M0 (cần máy có AArch32 EL0 để thử nhanh).
+1. ~~License~~: GPL-3.0-or-later (đã chọn).
+2. ~~Thiết bị mục tiêu~~: Nothing Phone 3 (đã chọn).
 3. Nguồn firmware chính thức người dùng dùng (FFU Lumia/Windows 10 Mobile build cuối 15254).

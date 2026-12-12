@@ -1,0 +1,49 @@
+name: Bug report
+description: Something does not work as documented.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste secrets, full logs or anything that identifies a person or device. Trim logs to the lines
+        that matter.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happens
+      description: The symptom, what you expected, and how often it happens.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Version, OS, runtime or hardware needed to reproduce the problem.
+      placeholder: "v0.1.0, macOS 15, Node 22"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Trimmed log lines, the command that produced them, and a CI run URL when the failure is in CI.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety
+      options:
+        - label: I removed secrets, personal information and device-identifying details from this report.
+          required: true

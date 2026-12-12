@@ -2,7 +2,7 @@
 
 Chạy **Windows 10 Mobile** (ARM) trong một app Android thông thường — không root, không flash — theo hướng của [iDroid](https://github.com/tiann/iDroid): không emulate phần cứng, chỉ thay **kernel** bằng một chương trình userland.
 
-> **Trạng thái: ý tưởng / nghiên cứu (M0).** Chưa có code chạy được. Xem [docs/plan.md](docs/plan.md) để biết hướng đi, rủi ro và lộ trình.
+> **Trạng thái: ý tưởng / nghiên cứu (M0).** Chưa có code chạy được. Máy mục tiêu: Nothing Phone 3 (Snapdragon 8s Gen 4). Xem [docs/plan.md](docs/plan.md) để biết hướng đi, rủi ro và lộ trình.
 
 ## Ý tưởng
 
@@ -31,4 +31,12 @@ spikes/     Thí nghiệm feasibility (M0)
 
 ## Pháp lý
 
-Không phân phối phần mềm của Microsoft. Firmware phải do người dùng cung cấp. Đóng góp theo quy tắc **clean-room** (không dùng code Windows bị rò rỉ). Chọn license trước khi nhận contribution.
+Không phân phối phần mềm của Microsoft. Firmware phải do người dùng cung cấp. Đóng góp theo quy tắc **clean-room** (không dùng code Windows bị rò rỉ).
+
+## License
+
+[GPL-3.0-or-later](LICENSE). Xem [CONTRIBUTING.md](CONTRIBUTING.md) cho commit convention, clean-room policy và quy trình PR.
+
+## Credits
+
+- Ý tưởng kiến trúc: [iDroid](https://github.com/tiann/iDroid) (GPL-3.0) — chưa sao chép code; nếu sau này tái dùng, ghi rõ ở đây.

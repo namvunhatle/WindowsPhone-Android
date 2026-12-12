@@ -1,0 +1,28 @@
+name: ci
+
+# Always runs: add path filters only if you add stacks with their own workflows, and keep one
+# check (this one) that every pull request can satisfy.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run scripts/ci.sh
+        run: |
+          if [ ! -x scripts/ci.sh ]; then
+            echo "::error::scripts/ci.sh is missing or not executable"
+            exit 1
+          fi
+          ./scripts/ci.sh

@@ -1,0 +1,26 @@
+name: Task
+description: A piece of planned work that is not a bug or a new feature.
+title: "[task] "
+labels: ["chore"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What to do
+      description: The work, the scope, and anything explicitly out of scope.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: How do we know it's done
+      description: Measurable completion criteria and the evidence to attach (CI run, command output, diff).
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Dependencies, related issues, or constraints. Optional.
+    validations:
+      required: false

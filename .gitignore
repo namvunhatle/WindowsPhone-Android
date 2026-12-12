@@ -1,0 +1,36 @@
+# OS and editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# secrets and local configuration
+.env
+.env.*
+*.pem
+*.key
+*.keystore
+*.jks
+local.*.json
+
+# build output and dependencies
+dist/
+build/
+out/
+target/
+node_modules/
+.gradle/
+__pycache__/
+*.pyc
+
+# logs and scratch
+*.log
+.work/
+tmp/
+
+# firmware and Microsoft binaries (never commit)
+*.ffu
+*.wim
+*.esd
+/firmware/
