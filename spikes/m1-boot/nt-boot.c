@@ -332,6 +332,64 @@ static void dump_ring(void)
     }
 }
 
+// ---- object manager --------------------------------------------------------------------------
+// A small object namespace: directories, events, symbolic links and ports, found by full path
+// (case-insensitive), and a handle table pointing into it. Files, sections and registry keys come later.
+
+enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_OTHER };
+#define MAX_OBJECTS 512
+#define MAX_HANDLES 1024
+#define HANDLE_BASE 0x100u
+
+typedef struct { int type; char name[192]; char target[192]; int signaled; } object;
+
+static object objs[MAX_OBJECTS];
+static int nobjs;
+static int handle_obj[MAX_HANDLES]; // object index + 1, 0 = free; handle value = HANDLE_BASE + 4 * slot
+
+static int ob_find(const char *path)
+{
+    for (int i = 0; i < nobjs; i++)
+        if (objs[i].name[0] && !strcasecmp(objs[i].name, path)) return i;
+    return -1;
+}
+
+static int ob_add(int type, const char *path, const char *target)
+{
+    if (nobjs == MAX_OBJECTS) return -1;
+    objs[nobjs].type = type;
+    snprintf(objs[nobjs].name, sizeof objs[nobjs].name, "%s", path);
+    snprintf(objs[nobjs].target, sizeof objs[nobjs].target, "%s", target ? target : "");
+    return nobjs++;
+}
+
+static uint32_t ob_handle(int obj)
+{
+    for (int i = 0; i < MAX_HANDLES; i++)
+        if (!handle_obj[i]) { handle_obj[i] = obj + 1; return HANDLE_BASE + 4u * (uint32_t)i; }
+    return 0;
+}
+
+static object *ob_from_handle(uint32_t h)
+{
+    uint32_t slot = (h - HANDLE_BASE) / 4;
+
+    if (h < HANDLE_BASE || h % 4 || slot >= MAX_HANDLES || !handle_obj[slot]) return NULL;
+    return &objs[handle_obj[slot] - 1];
+}
+
+static void ob_seed(void)
+{
+    static const char *dirs[] = { "\\", "\\KnownDlls", "\\KnownDlls32", "\\BaseNamedObjects", "\\Device", "\\KernelObjects", "\\ObjectTypes",
+                                  "\\Sessions", "\\Windows", "\\RPC Control", "\\Driver", "\\GLOBAL??", "\\??" };
+
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) ob_add(OB_DIR, dirs[i], NULL);
+    ob_add(OB_LINK, "\\KnownDlls\\KnownDllPath", "C:\\Windows\\System32");
+    ob_add(OB_LINK, "\\KnownDlls32\\KnownDllPath", "C:\\Windows\\System32");
+    ob_add(OB_LINK, "\\SystemRoot", "\\Device\\BootDevice\\Windows");
+    objs[ob_add(OB_EVENT, "\\Device\\VolumesSafeForWriteAccess", NULL)].signaled = 1;
+}
+
 // Read the ObjectName of an OBJECT_ATTRIBUTES (ARM32: Length, RootDirectory, ObjectName *, Attributes, ...) as ASCII.
 static void oa_name(uint32_t oa, char *out, size_t n)
 {
@@ -347,85 +405,147 @@ static void oa_name(uint32_t oa, char *out, size_t n)
     }
 }
 
-// NtOpenDirectoryObject(handle *, access, OBJECT_ATTRIBUTES *): only the directories ntdll's loader expects exist.
-static uint32_t sys_open_directory_object(kernel *k)
+// Full path of an OBJECT_ATTRIBUTES: ObjectName, made absolute with its RootDirectory handle. 0 on success, else a status.
+static uint32_t oa_path(uint32_t oa, char *out, size_t n)
 {
-    char name[128];
-    uint32_t ph = arg(0);
+    char name[192];
+    uint32_t root = in_guest(oa, 12) ? rd32(oa + 4) : 0;
 
-    (void)k;
-    oa_name(arg(2), name, sizeof name);
-    fprintf(stderr, "nt-boot: NtOpenDirectoryObject \"%s\"\n", name);
-    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
-    if (!strcasecmp(name, "\\KnownDlls") || !strcasecmp(name, "\\KnownDlls32") || !strcasecmp(name, "\\BaseNamedObjects")) {
-        wr32(ph, 0x40);
-        return STATUS_SUCCESS;
-    }
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-// Symbolic links under \KnownDlls: the loader asks where the known DLLs live.
-static const char *link_target(uint32_t root, const char *name)
-{
-    if (root == 0x40 && (!strcasecmp(name, "KnownDllPath") || !strcasecmp(name, "KnownDllPath32"))) return "C:\\Windows\\System32";
-    return NULL;
-}
-
-// NtOpenSymbolicLinkObject(handle *, access, OBJECT_ATTRIBUTES *)
-static uint32_t sys_open_symbolic_link_object(kernel *k)
-{
-    char name[128];
-    uint32_t ph = arg(0), oa = arg(2);
-
-    (void)k;
     oa_name(oa, name, sizeof name);
-    fprintf(stderr, "nt-boot: NtOpenSymbolicLinkObject root=%#x \"%s\"\n", rd32(oa + 4), name);
+    if (!root) { snprintf(out, n, "%s", name); return 0; }
+    {
+        object *r = ob_from_handle(root);
+
+        if (!r) return STATUS_INVALID_HANDLE;
+        snprintf(out, n, "%s%s%s", r->name, !strcmp(r->name, "\\") || name[0] == '\\' ? "" : "\\", name);
+    }
+    return 0;
+}
+
+static uint32_t put_handle(uint32_t ph, int obj)
+{
+    uint32_t h;
+
     if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
-    if (!link_target(rd32(oa + 4), name)) return STATUS_OBJECT_NAME_NOT_FOUND;
-    wr32(ph, 0x41);
+    if (obj < 0 || !(h = ob_handle(obj))) return 0xC000009Au; // STATUS_INSUFFICIENT_RESOURCES
+    wr32(ph, h);
     return STATUS_SUCCESS;
 }
+
+// Open an existing object of `type` by its OBJECT_ATTRIBUTES (oa argument index `oa_arg`).
+static uint32_t ob_open(unsigned oa_arg, int type, const char *what)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(oa_arg), path, sizeof path);
+    int o;
+
+    if (st) return st;
+    o = ob_find(path);
+    fprintf(stderr, "nt-boot: %s \"%s\"%s\n", what, path, o < 0 ? " (not found)" : "");
+    if (o < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (objs[o].type != type) return 0xC0000024u; // STATUS_OBJECT_TYPE_MISMATCH
+    return put_handle(arg(0), o);
+}
+
+// Create an object of `type` (oa argument index `oa_arg`): anonymous when there is no name. An existing name gives
+// a handle to the existing object and STATUS_OBJECT_NAME_EXISTS.
+static uint32_t ob_create(unsigned oa_arg, int type, const char *what)
+{
+    char path[384] = "";
+    uint32_t oa = arg(oa_arg), st;
+    int o;
+
+    if (oa && in_guest(oa, 12) && rd32(oa + 8)) {
+        if ((st = oa_path(oa, path, sizeof path))) return st;
+        if ((o = ob_find(path)) >= 0) {
+            fprintf(stderr, "nt-boot: %s \"%s\" (exists)\n", what, path);
+            if (objs[o].type != type) return 0xC0000024u;
+            st = put_handle(arg(0), o);
+            return st ? st : 0x40000000u; // STATUS_OBJECT_NAME_EXISTS
+        }
+        fprintf(stderr, "nt-boot: %s \"%s\"\n", what, path);
+    }
+    return put_handle(arg(0), ob_add(type, path, NULL));
+}
+
+static uint32_t sys_open_directory_object(kernel *k) { (void)k; return ob_open(2, OB_DIR, "NtOpenDirectoryObject"); }
+static uint32_t sys_open_symbolic_link_object(kernel *k) { (void)k; return ob_open(2, OB_LINK, "NtOpenSymbolicLinkObject"); }
+static uint32_t sys_open_event(kernel *k) { (void)k; return ob_open(2, OB_EVENT, "NtOpenEvent"); }
+static uint32_t sys_create_event(kernel *k)
+{
+    uint32_t st = ob_create(2, OB_EVENT, "NtCreateEvent"), h = in_guest(arg(0), 4) ? rd32(arg(0)) : 0;
+    object *o = h ? ob_from_handle(h) : NULL;
+
+    (void)k;
+    if (o && st == STATUS_SUCCESS) o->signaled = arg(4) != 0; // InitialState; the type (notification or synchronization) is not modelled yet
+    return st;
+}
+static uint32_t sys_create_object(kernel *k) { (void)k; return ob_create(2, OB_OTHER, "NtCreate*"); }
+static uint32_t sys_alpc_create_port(kernel *k) { (void)k; return ob_create(1, OB_PORT, "NtAlpcCreatePort"); }
+
+// NtSetEvent / NtResetEvent / NtClearEvent (handle, previous state *)
+static uint32_t event_state(unsigned set)
+{
+    object *o = ob_from_handle(arg(0));
+
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->type != OB_EVENT) return 0xC0000024u;
+    if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), (uint32_t)o->signaled);
+    o->signaled = (int)set;
+    return STATUS_SUCCESS;
+}
+static uint32_t sys_set_event(kernel *k) { (void)k; return event_state(1); }
+static uint32_t sys_reset_event(kernel *k) { (void)k; return event_state(0); }
 
 // NtQuerySymbolicLinkObject(handle, UNICODE_STRING *target, ULONG *length)
 static uint32_t sys_query_symbolic_link_object(kernel *k)
 {
-    uint32_t h = arg(0), us = arg(1), plen = arg(2), cap, buf;
-    const char *t = h == 0x41 ? "C:\\Windows\\System32" : NULL;
+    object *o = ob_from_handle(arg(0));
+    uint32_t us = arg(1), plen = arg(2), cap, buf;
     size_t n;
 
     (void)k;
-    if (!t) return STATUS_INVALID_HANDLE;
+    if (!o || o->type != OB_LINK) return STATUS_INVALID_HANDLE;
     if (!in_guest(us, 8)) return STATUS_ACCESS_VIOLATION;
-    n = strlen(t) * 2;
+    n = strlen(o->target) * 2;
     cap = K.cpu.mem[us + 2] | K.cpu.mem[us + 3] << 8;
     buf = rd32(us + 4);
     if (plen && in_guest(plen, 4)) wr32(plen, (uint32_t)n + 2);
     if (cap < n || !in_guest(buf, n)) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
-    for (size_t i = 0; i < strlen(t); i++) wr16(buf + 2 * (uint32_t)i, (uint16_t)(unsigned char)t[i]);
+    for (size_t i = 0; i < strlen(o->target); i++) wr16(buf + 2 * (uint32_t)i, (uint16_t)(unsigned char)o->target[i]);
     wr16(us, (uint16_t)n);
     return STATUS_SUCCESS;
 }
 
-// Placeholder objects (events, mutants, semaphores): a unique handle value and nothing behind it yet.
-static uint32_t next_handle = 0x100;
-
-static uint32_t sys_create_object(kernel *k)
+static uint32_t sys_close(kernel *k)
 {
+    uint32_t h = arg(0), slot = (h - HANDLE_BASE) / 4;
+
     (void)k;
-    if (!in_guest(arg(0), 4)) return STATUS_ACCESS_VIOLATION;
-    wr32(arg(0), next_handle);
-    next_handle += 4;
+    if (h < HANDLE_BASE || h % 4 || slot >= MAX_HANDLES || !handle_obj[slot]) return STATUS_INVALID_HANDLE;
+    handle_obj[slot] = 0;
     return STATUS_SUCCESS;
+}
+
+// NtOpenKey(handle *, access, OBJECT_ATTRIBUTES *): no registry yet; log what is asked for.
+static uint32_t sys_open_key_logged(kernel *k)
+{
+    char name[384];
+
+    (void)k;
+    if (oa_path(arg(2), name, sizeof name)) name[0] = 0;
+    fprintf(stderr, "nt-boot: NtOpenKey \"%s\" access=%#x (not found)\n", name, arg(1));
+    return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 // NtOpenFile / NtOpenSection: log the name for now and report not found, to see what the loader asks for.
 static uint32_t sys_open_logged(kernel *k)
 {
-    char name[256];
+    char name[384];
 
     (void)k;
-    oa_name(arg(2), name, sizeof name);
-    fprintf(stderr, "nt-boot: open root=%#x \"%s\" access=%#x\n", rd32(arg(2) + 4), name, arg(1));
+    if (oa_path(arg(2), name, sizeof name)) name[0] = 0;
+    fprintf(stderr, "nt-boot: open \"%s\" access=%#x\n", name, arg(1));
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
@@ -461,11 +581,11 @@ static uint32_t sys_query_system_information_ex(kernel *k)
     return STATUS_INVALID_INFO_CLASS;
 }
 
+static uint32_t sys_status_not_supported(kernel *k) { (void)k; return 0xC00000BBu; }
 static uint32_t sys_status_not_found(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
 static uint32_t sys_status_no_token(kernel *k) { (void)k; return 0xC000007Cu; }
 static uint32_t sys_status_access_denied(kernel *k) { (void)k; return 0xC0000022u; }
 
-static uint32_t sys_close(kernel *k) { (void)k; return STATUS_SUCCESS; }
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
 static uint32_t sys_not_found(kernel *k) { (void)k; return STATUS_OBJECT_NAME_NOT_FOUND; }
 
@@ -596,6 +716,10 @@ static uint32_t sys_query_system_information(kernel *k)
             wr32(buf + 8, 1);            // ActiveProcessorsAffinityMask of node 0
         }
         break;
+    case 0x9d: // SystemManufacturingInformation: Options, ProfileName (UNICODE_STRING): not in manufacturing mode
+        need = 12;
+        if (len >= need && in_guest(buf, need)) memset(K.cpu.mem + buf, 0, need);
+        break;
     case 0x32: // SystemRangeStart
         need = 4;
         if (len >= need && in_guest(buf, need)) wr32(buf, 0x80000000u);
@@ -684,16 +808,20 @@ static const svc_impl impls[] = {
     { "NtSetInformationThread", sys_ok },
     { "NtSetInformationProcess", sys_ok },
     { "NtQueryInformationProcess", sys_query_information_process },
-    { "NtOpenKey", sys_not_found },
-    { "NtOpenKeyEx", sys_not_found },
+    { "NtOpenKey", sys_open_key_logged },
+    { "NtOpenKeyEx", sys_open_key_logged },
     { "NtOpenDirectoryObject", sys_open_directory_object },
-    { "NtCreateEvent", sys_create_object },
+    { "NtCreateEvent", sys_create_event },
     { "NtCreateMutant", sys_create_object },
+    { "NtOpenEvent", sys_open_event },
+    { "NtAlpcCreatePort", sys_alpc_create_port },
     { "NtCreateWaitCompletionPacket", sys_create_object },
     { "NtCreateIoCompletion", sys_create_object },
     { "NtCreateTimer", sys_create_object },
     { "NtCreateTimer2", sys_create_object },
     { "NtSetInformationWorkerFactory", sys_ok },
+    { "NtShutdownWorkerFactory", sys_ok },
+    { "NtTraceControl", sys_status_not_supported },
     { "NtAssociateWaitCompletionPacket", sys_ok },
     { "NtCancelWaitCompletionPacket", sys_ok },
     { "NtCreateWorkerFactory", sys_create_object },
@@ -705,8 +833,9 @@ static const svc_impl impls[] = {
     { "NtOpenProcessToken", sys_status_no_token },
     { "NtOpenProcessTokenEx", sys_status_no_token },
     { "NtCreateSemaphore", sys_create_object },
-    { "NtSetEvent", sys_ok },
-    { "NtResetEvent", sys_ok },
+    { "NtSetEvent", sys_set_event },
+    { "NtResetEvent", sys_reset_event },
+    { "NtClearEvent", sys_reset_event },
     { "NtOpenFile", sys_open_logged },
     { "NtOpenSection", sys_open_logged },
     { "NtOpenSymbolicLinkObject", sys_open_symbolic_link_object },
@@ -800,6 +929,7 @@ int main(int argc, char **argv)
     K.cpu.mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (K.cpu.mem == MAP_FAILED) return die("cannot map guest memory", strerror(errno));
     K.heap_next = HEAP_START;
+    ob_seed();
 
     snprintf(path, sizeof path, "%s/ntdll.dll", K.dir);
     if ((rc = load_image("ntdll.dll", path))) return rc;
