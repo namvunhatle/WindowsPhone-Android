@@ -188,6 +188,29 @@ static void load_nls_mem(uint8_t *mem, uint32_t peb_off, uint32_t at, const char
     free(b);
 }
 
+// The kernel maps the API set schema (the ".apiset" section of apisetschema.dll) into every process and points
+// PEB.ApiSetMap at it; ntdll's loader resolves api-ms-win-* imports through it. Without it those names are looked up
+// as files and the load fails (STATUS_DLL_NOT_FOUND).
+#define APISET_BASE 0x7ff40000u
+#define APISET_MAX 0x40000u
+static void load_apiset_mem(uint8_t *mem)
+{
+    char path[512];
+    size_t len;
+    uint8_t *b;
+    uint32_t off, raw, virt;
+
+    snprintf(path, sizeof path, "%s/apisetschema.dll", K.dir);
+    if (!(b = slurp(path, &len))) return;                  // optional: only processes with api-ms-win imports need it
+    if (pe_section(b, len, ".apiset", &off, &raw, &virt) == PE_OK && raw && raw <= APISET_MAX) {
+        memcpy(mem + APISET_BASE, b + off, raw);
+        mem_wr32(mem, PEB + 0x38, APISET_BASE);            // ApiSetMap
+    } else {
+        fprintf(stderr, "nt-boot: warning: apisetschema.dll has no usable .apiset section, api-ms-win-* imports will not resolve\n");
+    }
+    free(b);
+}
+
 // The parts of the PEB every process gets: versions, processors, NLS. The loader fills in the rest.
 static void build_peb_mem(uint8_t *mem, uint32_t image_base)
 {
@@ -203,6 +226,7 @@ static void build_peb_mem(uint8_t *mem, uint32_t image_base)
     load_nls_mem(mem, 0x58, 0x7ff80000u, "c_1252.nls");    // AnsiCodePageData
     load_nls_mem(mem, 0x5c, 0x7ff90000u, "c_437.nls");     // OemCodePageData
     load_nls_mem(mem, 0x60, 0x7ffa0000u, "l_intl.nls");    // UnicodeCaseTableData
+    load_apiset_mem(mem);
 }
 
 static void build_process(const char *image_path, uint32_t exe_base, uint32_t ntdll_base)
