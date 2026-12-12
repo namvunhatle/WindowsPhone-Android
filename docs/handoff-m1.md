@@ -33,6 +33,8 @@ Assumptions that are not documented, only observed to work with this ntdll: `NtW
 
 Two bugs found while doing this are worth remembering: the initial parameters block must fill `MaximumLength` (offset 0), not only `Length` (offset 4), or `RtlNormalizeProcessParams` yields an empty command line (`argv[0]` NULL, and the child image path is lost); and a process's `ImagePathName` is a bare `C:\...` path, so `hostfs_resolve` accepts that as well as `\??\C:\...`.
 
+**ALPC server side (new, untested against the real `smss`)**: `nt-boot.c`, section "ALPC". Connection ports, communication port pairs, a message queue per port, `NtAlpcConnectPort` (blocks until accepted), `NtAlpcAcceptConnectPort`, `NtAlpcSendWaitReceivePort` (request, sync request, reply, receive) and `NtAlpcSetInformation` class 2 (associate a port with an IO completion port). Observed with the real `smss`: the server port is bound to a completion port at creation, the child `smss` (second instance, process 0x110) connects to `\SmApiPort` with a 244-byte connection message and then sends a 12-byte synchronous request; the 32-bit `PORT_MESSAGE` header is 0x18 bytes. Assumption not yet observed: the completion packet for a queued message uses key = the association key, apc context 0, status 0. `-t` prints every ALPC message (header fields, first 96 data bytes, thread id) as `nt-boot: ALPC ...`. Test: `test/app_alpc.c` (two threads, completion port, connect, accept, request, reply).
+
 ## Work loop (cloud first, see `AGENTS.md`)
 
 Edit, test and review in a cloud session. Only the run against the real ntdll happens on the maintainer's Mac, because the firmware files never leave it. Services live in `impls[]` in `nt-boot.c`; interpreter gaps are reported with the instruction bytes at `pc`.
