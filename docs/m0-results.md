@@ -51,7 +51,7 @@ Source: [spikes/m0-translator](../spikes/m0-translator). `make bench` runs the s
 
 | Where | Native | Interpreter | Slowdown | Guest speed |
 | --- | --- | --- | --- | --- |
-| CI-class x86_64 host (reference only) | 0.0099 s | 1.089 s | 110x | 95 MIPS |
+| x86_64 Xeon host, 4 cores (reference only, 3 runs, 2026-12-12) | 0.0101 s | 1.12 s | 107-112x | 93 MIPS |
 | Nothing Phone 3, app context | pending | pending | pending | pending |
 
 The host row only shows the interpreter is working; the number that matters is the device row. The interpreter decodes every instruction each time and has no translation cache, so it is a lower bound on what the M2 JIT must beat.
