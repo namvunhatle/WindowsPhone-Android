@@ -25,8 +25,23 @@ test: $(BUILD)/nt-run $(BUILD)/hello-nt.exe
 	$(BUILD)/nt-run $(BUILD)/hello-nt.exe > $(BUILD)/out.txt; test $$? -eq 42
 	echo "hello from NT" | cmp - $(BUILD)/out.txt && echo "ok: hello-nt.exe printed through NtWriteFile and exited through NtTerminateProcess"
 
+# Static-pie binaries for an aarch64 Linux/Android device (no libc on the device needed; works from adb shell and Termux).
+# Needs aarch64-linux-gnu-gcc. Run `make phone` then see README for pushing and running.
+A64CC ?= aarch64-linux-gnu-gcc
+A64   := $(BUILD)/aarch64
+$(A64)/nt-run: nt-run.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h | $(BUILD)
+	mkdir -p $(A64)
+	$(A64CC) -O2 -std=gnu11 -D_GNU_SOURCE -static-pie -fPIE -Wall -Wextra -I$(TR) -I$(PE) nt-run.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+$(A64)/m0-run: $(TR)/m0-run.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h | $(BUILD)
+	mkdir -p $(A64)
+	$(A64CC) -O2 -std=gnu11 -static-pie -fPIE -Wall -Wextra -I$(TR) $(TR)/m0-run.c $(TR)/decode.c $(TR)/exec.c -o $@
+# Everything to push: the two runners plus the (architecture independent) guest images.
+phone: $(A64)/nt-run $(A64)/m0-run $(BUILD)/hello-nt.exe $(BUILD)/ntdll.dll
+	$(MAKE) -C $(TR) build/bench-guest build/bench-native
+	cp $(BUILD)/hello-nt.exe $(BUILD)/ntdll.dll $(TR)/build/bench-guest $(A64)/
+
 $(BUILD):
 	mkdir -p $@
 clean:
 	rm -rf $(BUILD)
-.PHONY: test clean
+.PHONY: test phone clean

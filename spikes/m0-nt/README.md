@@ -22,3 +22,14 @@ build/nt-run [-s] build/hello-nt.exe
 - The real `ntdll.dll` is not run yet. It needs a PEB/TEB, loader data and many more services.
 - Interception is by the interpreter returning `STEP_SVC`. `seccomp`/`ptrace` on a native process is not needed while the guest is interpreted.
 - Run on the host only. Nothing Phone 3 results are still to be recorded in [docs/m0-results.md](../../docs/m0-results.md).
+
+## On a phone
+
+```bash
+make phone                                # static-pie aarch64 runners + guest images in build/aarch64 (needs aarch64-linux-gnu-gcc)
+adb push build/aarch64 /data/local/tmp/m0-nt
+adb shell 'cd /data/local/tmp/m0-nt && chmod 755 nt-run m0-run && ./nt-run hello-nt.exe; echo exit=$?'
+adb shell 'cd /data/local/tmp/m0-nt && ./m0-run -s bench-guest'   # interpreter speed (MIPS)
+```
+
+Expected: `hello from NT`, `exit=42`. In Termux, copy the folder to `~` and run the same commands (static-pie is accepted there).
