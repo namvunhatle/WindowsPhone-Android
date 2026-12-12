@@ -618,6 +618,32 @@ static uint32_t sys_create_symbolic_link_object(kernel *k)
 static uint32_t sys_create_object(kernel *k) { (void)k; return ob_create(2, OB_OTHER, "NtCreate*"); }
 static uint32_t sys_alpc_create_port(kernel *k) { (void)k; return ob_create(1, OB_PORT, "NtAlpcCreatePort"); }
 
+// Trace aid (-t): print an ALPC message, collapsing a repeat of the previous line into a count.
+static void alpc_dump(const char *what, uint32_t msg, uint32_t flags)
+{
+    static char last[512];
+    static unsigned repeats;
+    char line[512], *q = line;
+    uint32_t tid = rd32(K.cpu.tpidrurw + 0x24), total = 0;
+
+    if (!K.trace) return;
+    if (msg && in_guest(msg, 0x18)) { // 32-bit PORT_MESSAGE: 0x18 bytes, then the data
+        total = rd16(msg + 2);
+        q += snprintf(q, 140, "%s tid %#x flags %#x: data %u total %u type %#x info %#x client %u.%u msgid %u view %#x data:",
+                      what, tid, flags, rd16(msg), total, rd16(msg + 4), rd16(msg + 6),
+                      rd32(msg + 8), rd32(msg + 12), rd32(msg + 0x10), rd32(msg + 0x14));
+        for (uint32_t i = 0x18; i < total && i < 0x18 + 0x60 && in_guest(msg + i, 1); i++)
+            q += snprintf(q, 5, " %02x", K.cpu.mem[msg + i]);
+    } else {
+        snprintf(line, sizeof line, "%s tid %#x flags %#x: no message", what, tid, flags);
+    }
+    if (!strcmp(line, last)) { repeats++; return; }
+    if (repeats) fprintf(stderr, "nt-boot:   (previous ALPC line repeated %u more times)\n", repeats);
+    repeats = 0;
+    snprintf(last, sizeof last, "%s", line);
+    fprintf(stderr, "nt-boot: ALPC %s\n", line);
+}
+
 // NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length,
 // receive attrs, timeout): messages are accepted and dropped. Nothing is delivered back yet, so a caller
 // that blocks for a reply will need a real port queue.
@@ -628,6 +654,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
 
     (void)k;
     if (!o || o->type != OB_PORT) return STATUS_INVALID_HANDLE;
+    alpc_dump(arg(2) ? "send" : "receive", arg(2), arg(1));
     if (buflen && in_guest(buflen, 4)) wr32(buflen, 0);
     return STATUS_SUCCESS;
 }
@@ -647,6 +674,7 @@ static uint32_t sys_alpc_connect_port(kernel *k)
     ustr_read(name, path, sizeof path);
     server = ob_find(path);
     fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
+    alpc_dump("connect", msg, arg(4));
     if (server < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (objs[server].type != OB_PORT) return 0xC0000024u;                 // STATUS_OBJECT_TYPE_MISMATCH
     if ((o = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
