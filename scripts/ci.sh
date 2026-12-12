@@ -43,6 +43,18 @@ else
   echo "ok: no Microsoft binaries tracked"
 fi
 
+# Clean-room guard for text files: no pasted byte dumps (24 or more hex bytes in a row) and no instruction-trace lines
+# (`nt-boot -i` output) from the firmware's code. Small snippets belong in a chat, not in the repository.
+dumps=$(git ls-files docs spikes scripts '*.md' | grep -E '\.(md|c|h|txt|py|sh)$' | grep -v '^scripts/ci.sh$' \
+  | xargs grep -nE '(\b[0-9a-fA-F]{2}\b[ ,]+(0x)?){24,}|^i[0-9]{4,} [A-Za-z0-9_.]+![A-Za-z0-9_]+\+0x' 2>/dev/null | cut -c1-120 || true)
+if [ -n "$dumps" ]; then
+  echo "::error::byte dump or instruction trace of firmware code found:"
+  echo "$dumps"
+  fail=1
+else
+  echo "ok: no byte dumps or instruction traces"
+fi
+
 # Spikes: build and run on the host (needs clang, lld and qemu-user; CI installs them).
 if command -v clang >/dev/null 2>&1 && { command -v qemu-aarch64-static || command -v qemu-aarch64; } >/dev/null 2>&1; then
   make -s -C spikes/m0-probe test >/dev/null && echo "ok: spikes/m0-probe"
