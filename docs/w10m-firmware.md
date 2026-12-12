@@ -7,6 +7,16 @@ Microsoft binaries are proprietary. This repo is public: **never commit them**.
 Final W10M build: **15254.603** (KB4535289, 2020-01-14, v1709).
 Devices: Lumia 950 (RM-1104/RM-1105/RM-1118) and 950 XL (RM-1085/RM-1116).
 
+## Direct download sources (UNVERIFIED from CI/cloud: hosts were unreachable)
+WDRT is Windows-only. On macOS, fetch the `.ffu` directly with `curl -L -C - -o firmware/<name>.ffu <url>`:
+- Internet Archive collection `W10M_FFUs`, e.g.
+  `https://archive.org/download/W10M_FFUs/Microsoft/Lumia%20950%20(RM-1104%20059X4S9%20000-88)/`
+  (third-party mirror; check the file name contains 15254.603).
+- XDA thread "Generic EU FFU image ... Direct Microsoft links" lists
+  `softwareupdate.vo.msecnd.net` URLs (Microsoft CDN, preferred when it has 15254.x).
+Verify the build number before use. FFU extraction on macOS needs a tool
+that can read FFU (e.g. WPInternals via a Windows VM); no native Mac tool is confirmed.
+
 ## Steps (run on your own machine)
 1. Install Microsoft's *Windows Device Recovery Tool* (WDRT) on Windows.
 2. Select the phone (or "Look for a phone" -> choose the model) and let it
