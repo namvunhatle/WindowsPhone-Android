@@ -25,7 +25,9 @@ Needs a C compiler for the host, and `clang` with `lld` for the armv7 guests (`C
 
 Supported: Thumb-2 integer instructions (data processing, shifts, multiply, divide, bit fields, byte reversal, extends, `ldrex`/`strex`, load/store single, dual and multiple, `tbb`/`tbh`, `cbz`, `it`, `svc`), as emitted by clang.
 
-Not supported yet, reported as `STEP_UNSUPPORTED`: VFP, NEON, saturating and parallel arithmetic, 16-bit halfword multiplies, coprocessor and system instructions. ARM state is not supported either (Windows 10 Mobile user mode is Thumb-2 only); a branch to an even address returns `STEP_ARM_STATE`.
+Also supported (needed by the real ntdll): `ldrexd`/`strexd`, `mrc`/`mcr` on the CP15 thread ID registers, the DSP extension (parallel add/subtract, `sel`, `qadd` family, `ssat`/`usat`, 16-bit multiplies, `smmul`, `usad8`).
+
+Not supported yet, reported as `STEP_UNSUPPORTED`: VFP, NEON, `pkhbt`/`pkhtb`, dual long multiplies (`smlald`), other coprocessor and system instructions. ARM state is not supported either (Windows 10 Mobile user mode is Thumb-2 only); a branch to an even address returns `STEP_ARM_STATE`.
 
 Guest memory is one flat host mapping that starts at guest address 0, accessed with a bounds check. There is no translation cache and no JIT. System calls are not interpreted here: `thumb_run_one` returns `STEP_SVC` and the host decides. M0.4 will do that with `seccomp` or `ptrace` on the real process.
 

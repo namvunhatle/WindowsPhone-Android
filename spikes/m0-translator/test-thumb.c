@@ -104,7 +104,8 @@ static const decode_case decode_cases[] = {
     D("mrc p15, 0, r0, c13, c0, 2", 0xee1d, 0x0f50, C_RD | C_IMM, .op = T_MRC, .len = 4, .rd = 0, .imm = 0x0d20),
     D("vadd.f32 s0, s1, s2", 0xee30, 0x0a81, 0, .op = T_UNSUPPORTED, .len = 4),
     D("mrs r0, apsr", 0xf3ef, 0x8000, 0, .op = T_UNSUPPORTED, .len = 4),
-    D("ssat r0, #8, r1", 0xf301, 0x0007, 0, .op = T_UNSUPPORTED, .len = 4),
+    D("ssat r0, #8, r1", 0xf301, 0x0007, C_RD | C_RN, .op = T_SSAT, .len = 4, .rd = 0, .rn = 1),
+    D("uqsub16 r2, r3, r2", 0xfad3, 0xf252, C_RD | C_RN | C_RM, .op = T_PAR, .len = 4, .rd = 2, .rn = 3, .rm = 2),
 };
 
 static void test_decoder(void)
@@ -334,7 +335,11 @@ static const exec_case exec_cases[] = {
   { "vadd.f32 s0, s1, s2", .code = {0xee30, 0x0a81}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
   { "udf #1", .code = {0xde01}, .ncode = 1, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
   { "mrs r0, apsr", .code = {0xf3ef, 0x8000}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
-  { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
+  { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .in = {{2, 0x100}}, .out = {{1, 0x7f}}, .flags_out = "", },
+  { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .in = {{2, 0xffffff00}}, .out = {{1, 0xffffff80}}, .flags_out = "", },
+  { "uqsub16 r2, r3, r2", .code = {0xfad3, 0xf252}, .ncode = 2, .steps = 1, .in = {{3, 0x20000}, {4, 0x10001}}, .out = {{3, 0x1}}, .flags_out = "", },
+  { "smulbb r0, r1, r2", .code = {0xfb11, 0xf002}, .ncode = 2, .steps = 1, .in = {{2, 0xffff0003}, {3, 0x5}}, .out = {{1, 0xf}}, .flags_out = "", },
+  { "smultt r0, r1, r2", .code = {0xfb11, 0xf032}, .ncode = 2, .steps = 1, .in = {{2, 0xfffe0003}, {3, 0x00030005}}, .out = {{1, 0xfffffffa}}, .flags_out = "", },
 };
 
 static const char *flag_string(const thumb_cpu *c)
@@ -450,6 +455,30 @@ static void test_cp15(void)
     CHECK(thumb_run_one(&c) == STEP_UNSUPPORTED, "other cp15 registers are unsupported");
 }
 
+// uadd8 sets GE, sel uses it; qadd saturates and sets Q.
+static void test_dsp(void)
+{
+    static uint8_t mem[MEM_SIZE];
+    thumb_cpu c;
+    // uadd8 r0, r1, r2 ; sel r3, r4, r5 ; qadd r6, r7, r8 (Rd = Rm + Rn, Rm = r7, Rn = r8)
+    static const uint16_t code[] = { 0xfa81, 0xf042, 0xfaa4, 0xf385, 0xfa88, 0xf687 };
+
+    memset(&c, 0, sizeof c);
+    memcpy(mem + CODE_ADDR, code, sizeof code);
+    c.mem = mem;
+    c.mem_size = sizeof mem;
+    c.r[15] = CODE_ADDR;
+    c.r[1] = 0x01ff0280;
+    c.r[2] = 0x01010101;
+    c.r[4] = 0xaaaaaaaa;
+    c.r[5] = 0x55555555;
+    c.r[7] = 0x7fffffff;
+    c.r[8] = 1;
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[0] == 0x02000381 && c.ge == 4, "uadd8 result %08x ge %x", c.r[0], c.ge);
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[3] == 0x55aa5555, "sel %08x", c.r[3]);
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[6] == 0x7fffffff && c.q == 1, "qadd saturates and sets Q");
+}
+
 // ldrexd r6, r7, [r0] ; strexd r2, r4, r5, [r0] ; strexd r3, r4, r5, [r0]
 static void test_exclusive_dword(void)
 {
@@ -483,6 +512,7 @@ int main(void)
     test_executor_random();
     test_cp15();
     test_exclusive_dword();
+    test_dsp();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

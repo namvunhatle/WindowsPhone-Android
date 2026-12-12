@@ -15,6 +15,9 @@ enum thumb_op {
     T_CLZ, T_RBIT, T_REV, T_REV16, T_REVSH,
     T_SXTB, T_SXTH, T_UXTB, T_UXTH, T_SXTB16, T_UXTB16,         // rotate by `imm`; add rn when rn != 15
     T_MUL, T_MLA, T_MLS, T_UMULL, T_SMULL, T_UMLAL, T_SMLAL, T_UDIV, T_SDIV,
+    // DSP extension: parallel add/subtract (imm = op << 8 | kind), sel, saturating arithmetic, 16-bit multiplies.
+    T_PAR, T_SEL, T_QADD, T_QSUB, T_QDADD, T_QDSUB, T_SSAT, T_USAT,
+    T_SMULXY, T_SMULWY, T_SMUAD, T_SMUSD, T_SMMUL, T_SMMLS, T_USAD8, T_SMLALXY,
     // Branches.
     T_B, T_BL, T_BX, T_BLX, T_CBZ, T_CBNZ, T_TBB, T_TBH, T_IT, T_SVC,
     // Memory.
@@ -59,6 +62,7 @@ typedef enum {
 typedef struct {
     uint32_t r[16];           // r[15] is the address of the next instruction to execute
     uint8_t n, z, c, v;       // condition flags, 0 or 1
+    uint8_t q, ge;            // sticky saturation flag; GE[3:0] from parallel add/subtract
     uint8_t itstate;
     uint8_t excl_valid;       // exclusive monitor: set by ldrex, cleared by strex and clrex
     uint32_t excl_addr;

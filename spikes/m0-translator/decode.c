@@ -316,7 +316,20 @@ static void decode_plain_imm(uint16_t hw1, uint16_t hw2, thumb_insn *d)
         d->imm = lsb;
         d->shamt = (uint8_t)(top - lsb + 1);
         break;
-    default: unsupported(d); break; // ssat, usat
+    case 0x10: case 0x12: case 0x18: case 0x1a: { // ssat, usat: saturate (Rn shifted) to sat_imm bits
+        unsigned sh = BITS(hw1, 5, 5), amt = lsb;
+        d->op = op < 0x18 ? T_SSAT : T_USAT;
+        d->rd = (uint8_t)rd;
+        d->rn = (uint8_t)rn;
+        d->sh = sh ? SH_ASR : SH_LSL;
+        d->imm = amt;
+        d->shamt = (uint8_t)(op < 0x18 ? top + 1 : top);
+        if (sh && amt == 0) d->imm = 32;
+        if (sh == 0 && (op & 2)) unsupported(d);
+        if (sh && !(op & 2)) unsupported(d);
+        break;
+    }
+    default: unsupported(d); break;
     }
 }
 
@@ -469,8 +482,25 @@ static void decode_dp_register(uint16_t hw1, uint16_t hw2, thumb_insn *d)
         d->op = T_CLZ;
         d->rd = (uint8_t)rd;
         d->rm = (uint8_t)rm;
+    } else if (op1 == 8 && op2 >= 8 && op2 <= 11) { // qadd qdadd qsub qdsub: Rd = Rm op Rn
+        static const uint8_t ops[4] = { T_QADD, T_QDADD, T_QSUB, T_QDSUB };
+        d->op = ops[op2 - 8];
+        d->rd = (uint8_t)rd;
+        d->rn = (uint8_t)rn;
+        d->rm = (uint8_t)rm;
+    } else if (op1 == 10 && op2 == 8) {
+        d->op = T_SEL;
+        d->rd = (uint8_t)rd;
+        d->rn = (uint8_t)rn;
+        d->rm = (uint8_t)rm;
+    } else if (op1 >= 8 && op2 < 8 && (op1 & 7) != 3 && (op1 & 7) != 7 && op2 != 3 && op2 != 7) {
+        d->op = T_PAR; // s/q/sh/u/uq/uh add16 asx sax sub16 add8 sub8
+        d->rd = (uint8_t)rd;
+        d->rn = (uint8_t)rn;
+        d->rm = (uint8_t)rm;
+        d->imm = ((op1 & 7) << 8) | op2;
     } else {
-        unsupported(d); // parallel add/sub, saturating, ...
+        unsupported(d);
     }
 }
 
@@ -486,6 +516,13 @@ static void decode_multiply(uint16_t hw1, uint16_t hw2, thumb_insn *d)
     if (!BITS(hw1, 7, 7)) { // 32-bit multiply
         if (op1 == 0 && op2 == 0) d->op = ra == 15 ? T_MUL : T_MLA;
         else if (op1 == 0 && op2 == 1) d->op = T_MLS;
+        else if (op1 == 1 && (op2 & 0xc) == 0) { d->op = T_SMULXY; d->imm = op2 & 3; }        // smulxy, smlaxy
+        else if (op1 == 3 && (op2 & 0xe) == 0) { d->op = T_SMULWY; d->imm = op2 & 1; }       // smulwy, smlawy
+        else if (op1 == 2 && (op2 & 0xe) == 0) { d->op = T_SMUAD; d->imm = op2 & 1; }        // smuad, smlad
+        else if (op1 == 4 && (op2 & 0xe) == 0) { d->op = T_SMUSD; d->imm = op2 & 1; }        // smusd, smlsd
+        else if (op1 == 5 && (op2 & 0xe) == 0) { d->op = T_SMMUL; d->imm = op2 & 1; }        // smmul, smmla
+        else if (op1 == 6 && (op2 & 0xe) == 0) { d->op = T_SMMLS; d->imm = op2 & 1; }
+        else if (op1 == 7 && op2 == 0) d->op = T_USAD8;                                         // usad8, usada8
         else unsupported(d);
         return;
     }
@@ -493,6 +530,7 @@ static void decode_multiply(uint16_t hw1, uint16_t hw2, thumb_insn *d)
     if (op1 == 0 && op2 == 0) d->op = T_SMULL;
     else if (op1 == 2 && op2 == 0) d->op = T_UMULL;
     else if (op1 == 4 && op2 == 0) d->op = T_SMLAL;
+    else if (op1 == 4 && (op2 & 0xc) == 8) { d->op = T_SMLALXY; d->imm = op2 & 3; }
     else if (op1 == 6 && op2 == 0) d->op = T_UMLAL;
     else if (op1 == 1 && op2 == 0xf && ra == 0xf) d->op = T_SDIV;
     else if (op1 == 3 && op2 == 0xf && ra == 0xf) d->op = T_UDIV;
