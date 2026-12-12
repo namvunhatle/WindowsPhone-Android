@@ -66,5 +66,5 @@ Start screen and Action Center boot to an interactive state. Composition on the 
 ## Open questions
 
 1. Interpreter first or JIT first? (Plan: interpreter in M0, JIT from M2.)
-2. Translator written from scratch or built on an existing GPL-compatible one?
+2. ~~Translator written from scratch or built on an existing GPL-compatible one?~~ Decided: from scratch (M0.2).
 3. Which FFU image(s) to validate against?

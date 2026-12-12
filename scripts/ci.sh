@@ -50,6 +50,18 @@ else
   echo "warn: clang or qemu-user missing, skipping spikes (install them to run the full check)"
 fi
 
+if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+  if out=$(make -s -C spikes/m0-translator test 2>&1); then
+    echo "ok: spikes/m0-translator"
+  else
+    echo "::error::spikes/m0-translator failed:"
+    echo "$out" | tail -40
+    fail=1
+  fi
+else
+  echo "warn: clang or lld missing, skipping spikes/m0-translator"
+fi
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
