@@ -1779,6 +1779,19 @@ static uint32_t copy_process_parameters(process *p, uint32_t src)
     return 0;
 }
 
+// Imports of an image mapped by NtCreateUserProcess: bind what is already loaded in the new process (ntdll.dll) and leave
+// the rest at 0 without failing. The kernel does not resolve imports either; ntdll's loader loads the other DLLs
+// (csrss.exe imports CSRSRV.dll, for one) through the file and section calls and snaps the import table itself.
+static int resolve_import_lenient(void *ctx, const char *dll, const char *name, uint16_t ordinal, uint32_t *addr)
+{
+    process *p = ctx;
+    module *m = find_module_in(p, dll);
+
+    (void)ordinal;
+    *addr = m && name ? pe_export(p->mem + m->base, m->size, m->base, name) : 0;
+    return 0;
+}
+
 // Map a PE file into a process, at its preferred base, and record it as a module for import resolution.
 static uint32_t map_image_into(process *p, const char *host, const char *name)
 {
@@ -1805,7 +1818,7 @@ static uint32_t map_image_into(process *p, const char *host, const char *name)
     m->size = info.size_of_image;
     m->entry = info.entry_rva ? m->base + info.entry_rva : 0;
     p->nmods++;
-    rc = pe_map(file, len, p->mem + m->base, m->size, m->base, resolve_import, p);
+    rc = pe_map(file, len, p->mem + m->base, m->size, m->base, resolve_import_lenient, p);
     free(file);
     return rc == PE_OK ? info.image_base : 0xC000007Bu;
 }
