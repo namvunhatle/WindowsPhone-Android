@@ -80,3 +80,8 @@ The repo is also cloned on the Mac, so a branch can be fetched instead of a tarb
 - Clean-room: no Microsoft binaries or text in git (CI rejects `.dll`/`.exe`/`.ffu`...). Hashes and build numbers are fine. Struct layouts come from public documentation and observed behaviour.
 - `scripts/ci.sh` also rejects absolute home paths such as `/Users/<name>/`; keep personal paths out of the repo and out of docs.
 - On the Mac, sources need only `cc`; the cloud container has clang, lld-link, python3 and (after `apt-get update`) aarch64 cross tools and qemu-user-static.
+
+## Update 2026-12-13: the opcode-3 refusal (PortContext)
+
+The child smss registers its `csrss.exe` with an opcode-3 request (message: opcode, status slot, 0x44, process and thread handles, pid, tid). The parent refused it with `STATUS_UNSUCCESSFUL` (reply status at data +4) and the child terminated csrss with that status, which is the `param[1]` of the `0xC000021A` hard error. Cause, found by reading the parent's request loop: after each receive smss asks for the Context message attribute (`AlpcGetMessageAttribute`, flag `0x20000000`) and takes the PortContext from it, the pointer it passed to `NtAlpcAcceptConnectPort`; the opcode-3 handler reads the sender's process handle through that context, and a NULL context gives handle 0 and the refusal. `nt-boot` now keeps the accept's PortContext on the server communication port and writes the Context attribute (PortContext, MessageContext 0, Sequence, MessageId) into the receive attributes buffer when `AllocatedAttributes` asks for it (`alpc_write_context`). Test: `test/app_alpc.c` checks the context and message id. Not yet run against the real files; the next stop is probably in what the handler does after the session-id lookup.
+

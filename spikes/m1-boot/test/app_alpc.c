@@ -54,6 +54,7 @@ void app_main(void)
 {
     HANDLE io = 0, sp = 0, cp = 0, th = 0;
     unsigned assoc[2], key = 0, apc = 0, iosb[2], len;
+    unsigned rattrs[7] = { 0x20000000, 0 };                          // ALPC_MESSAGE_ATTRIBUTES with room for the Context attribute
     pmsg rx, tx = { 4, 0x1c, 0, 0, 0, 0, 0, 0, { 0xbbbb } };
     long long zero = 0;
     int ok = 1;
@@ -67,9 +68,10 @@ void app_main(void)
     len = sizeof rx;
     ok = ok && NtAlpcSendWaitReceivePort(sp, 0, 0, 0, &rx, &len, 0, &zero) == 0 && rx.type == 10 && rx.data[0] == 0x11111111;
     rx.data[0] = 0x22222222;
-    ok = ok && NtAlpcAcceptConnectPort(&cp, sp, 0, 0, 0, 0, &rx, 0, 1) == 0;
+    ok = ok && NtAlpcAcceptConnectPort(&cp, sp, 0, 0, 0, (void *)0x5a5a, &rx, 0, 1) == 0;                // PortContext 0x5a5a
     len = sizeof rx;
-    ok = ok && NtAlpcSendWaitReceivePort(cp, 0, 0, 0, &rx, &len, 0, 0) == 0 && rx.type == 1 && rx.data[0] == 0xaaaa; // blocks for the request
+    ok = ok && NtAlpcSendWaitReceivePort(cp, 0, 0, 0, &rx, &len, rattrs, 0) == 0 && rx.type == 1 && rx.data[0] == 0xaaaa; // blocks for the request
+    ok = ok && (rattrs[1] & 0x20000000) && rattrs[2] == 0x5a5a && rattrs[5] == rx.id;                  // Context: the accept's PortContext, the MessageId
     tx.id = rx.id;
     ok = ok && NtAlpcSendWaitReceivePort(cp, 0, &tx, 0, 0, 0, 0, 0) == 0;                           // the reply wakes the client
     ok = ok && NtWaitForSingleObject(th, 0, 0) == 0 && client_ok;

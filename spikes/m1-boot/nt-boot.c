@@ -2297,6 +2297,7 @@ typedef struct {
     int nwait, wait_obj[MAX_WAIT], wait_all;
     int port;                   // WK_PORT, WK_FACTORY: the completion port object
     uint32_t cap;               // WK_FACTORY: capacity (in packets) of the buffer out[0]
+    uint32_t attrs;             // WK_ALPC: the receive message attributes buffer (0: none)
     uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*; WK_ALPC message*, length*, request id (0: any); WK_CONNECT message*, length*
     int obj;                    // the thread's own object
     int fac, fresh;             // worker thread of this factory; has not asked for work yet
@@ -3012,6 +3013,7 @@ typedef struct {
     int parent;                        // server communication ports: the connection port that accepted them
     int comp;                          // associated IO completion port object, -1 none
     uint32_t key;                      // its completion key
+    uint32_t ctx;                      // server communication ports: the PortContext given to NtAlpcAcceptConnectPort
     amsg q[ALPC_QMAX];
     unsigned head, n;
 } alpcp;
@@ -3034,7 +3036,33 @@ static int alpc_pend_take(uint32_t id)
 }
 
 // Write message m into thread i's buffer `buf` (length in `lenp`). 0 or STATUS_BUFFER_TOO_SMALL.
-static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, const amsg *m)
+static uint32_t alpc_seq;
+
+// The Context message attribute (ALPC_CONTEXT_ATTR: PortContext, MessageContext, Sequence, MessageId, CallbackId; 20
+// bytes in a 32-bit process), when the receive attributes buffer has room for it: it sits after the 8-byte header and
+// after the larger-numbered attributes that were allocated (security 12 bytes, data view 16 bytes). smss reads the
+// PortContext of a request from it (the pointer it passed to NtAlpcAcceptConnectPort); a NULL one is refused.
+static void alpc_write_context(uint8_t *mem, uint32_t attrs, const amsg *m)
+{
+    uint32_t alloc, valid, off = 8, ctx = 0;
+
+    if (!attrs || attrs + 8 > GUEST_SIZE) return;
+    memcpy(&alloc, mem + attrs, 4);
+    if (!(alloc & 0x20000000u)) return;
+    if (alloc & 0x80000000u) off += 12;
+    if (alloc & 0x40000000u) off += 16;
+    if (attrs + off + 20 > GUEST_SIZE) return;
+    if (m->type == ALPC_REQUEST && m->from >= 0 && ap[m->from].peer >= 0) ctx = ap[ap[m->from].peer].ctx;
+    memset(mem + attrs + off, 0, 20);
+    memcpy(mem + attrs + off, &ctx, 4);                // PortContext; MessageContext stays 0
+    { uint32_t seq = ++alpc_seq; memcpy(mem + attrs + off + 8, &seq, 4); }
+    memcpy(mem + attrs + off + 12, &m->id, 4);         // MessageId
+    memcpy(&valid, mem + attrs + 4, 4);
+    valid |= 0x20000000u;
+    memcpy(mem + attrs + 4, &valid, 4);
+}
+
+static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs, const amsg *m)
 {
     uint8_t *mem = thread_mem(i);
     uint32_t total = ALPC_HDR + m->len, cap;
@@ -3053,6 +3081,7 @@ static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, const amsg *m)
     memcpy(mem + buf + 12, &m->tid, 4);
     memcpy(mem + buf + 16, &m->id, 4);
     memcpy(mem + buf + ALPC_HDR, m->data, m->len);
+    alpc_write_context(mem, attrs, m);
     return 0;
 }
 
@@ -3079,7 +3108,7 @@ static int alpc_waiter(int po, uint32_t id)
 
 static void alpc_to_waiter(int i, const amsg *m)
 {
-    wake(i, alpc_deliver(i, thr[i].out[0], thr[i].out[1], m));
+    wake(i, alpc_deliver(i, thr[i].out[0], thr[i].out[1], thr[i].attrs, m));
 }
 
 // Queue a message on port po: a waiting receiver gets it at once, otherwise it waits in the queue and the port's
@@ -3213,6 +3242,7 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
         alpc_new(sp, 2);
         ap[sp].peer = client;
         ap[sp].parent = (int)(cp - objs);
+        ap[sp].ctx = arg(5);                                             // PortContext, handed back with every request
         ap[client].peer = sp;
         ap[sp].comp = ap[cp - objs].comp;                                // communication ports report to the same completion port
         ap[sp].key = ap[cp - objs].key;
@@ -3221,7 +3251,7 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
         if (ci >= 0) {
             alpc_read(reqmsg, &reply);
             reply.type = 0;
-            alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], &reply);    // the reply data returns in the client's connection message
+            alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], 0, &reply);    // the reply data returns in the client's connection message
             wake(ci, STATUS_SUCCESS);
         }
     } else {
@@ -3282,7 +3312,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
                 t->state = TS_BLOCKED;
                 t->wait = WK_ALPC;
                 t->port = po;
-                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id;
+                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id; t->attrs = arg(6);
                 return SVC_BLOCKED;
             }
         } else if (ap[po].kind == 2) {                                   // reply from the server
@@ -3304,7 +3334,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
         uint32_t st;
 
         if (alpc_pop(po, &m)) {
-            if ((st = alpc_deliver(cur, recv, lenp, &m))) return st;
+            if ((st = alpc_deliver(cur, recv, lenp, arg(6), &m))) return st;
             return STATUS_SUCCESS;
         }
         t->deadline = deadline_from(arg(7));
@@ -3312,7 +3342,7 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
         t->state = TS_BLOCKED;
         t->wait = WK_ALPC;
         t->port = po;
-        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0;
+        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0; t->attrs = arg(6);
         return SVC_BLOCKED;
     }
     return STATUS_SUCCESS;
