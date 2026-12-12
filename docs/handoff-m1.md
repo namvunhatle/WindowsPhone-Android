@@ -91,3 +91,5 @@ After the PortContext fix the opcode-3 reply became `STATUS_NO_SUCH_PACKAGE` (`0
 
 
 Update 2026-12-13 (image views): since the IAT of an image view is no longer zeroed, `smss` goes on to register `kernelbase.dll` as a known DLL. Its preferred base (0x10000000) lies inside the `NtAllocateVirtualMemory` arena, where the view overwrote the process heap and `RtlAllocateHeap` spun on the damaged free list. `range_free` now treats the whole arena (HEAP_START..HEAP_END) as taken, so such views fall back to an allocated, relocated base. Not yet re-run on the real firmware.
+
+Update 2026-12-13 (csrss runs): with `csrsrv.dll` now loaded through the guest loader, `csrss` initialises and ends itself with `STATUS_INVALID_HANDLE` (0xC0000008): it calls `NtQueryInformationToken(-4, TokenUser)` and the kernel only knew real token handles and class 10. The pseudo handles -4 and -6 now name the process token and `TokenUser` returns S-1-5-18. The child `smss` then waits on csrss's exit and calls `NtQueryEvent` (was unimplemented); class 0 (type and state) now exists. Not yet re-run on the real firmware.

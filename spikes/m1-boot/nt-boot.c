@@ -665,6 +665,24 @@ static uint32_t event_state(unsigned set)
 static uint32_t sys_set_event(kernel *k) { (void)k; return event_state(1); }
 static uint32_t sys_reset_event(kernel *k) { (void)k; return event_state(0); }
 
+// NtQueryEvent(handle, class, buffer, length, return length *): class 0 EVENT_BASIC_INFORMATION {EventType (0 notification,
+// 1 synchronization), EventState}.
+static uint32_t sys_query_event(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t buf = arg(2), len = arg(3), ret = arg(4);
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->type != OB_EVENT) return 0xC0000024u;                        // STATUS_OBJECT_TYPE_MISMATCH
+    if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
+    if (len < 8 || !in_guest(buf, 8)) return 0xC0000004u;               // STATUS_INFO_LENGTH_MISMATCH
+    wr32(buf, o->auto_reset ? 1 : 0);
+    wr32(buf + 4, o->signaled ? 1 : 0);
+    if (ret && in_guest(ret, 4)) wr32(ret, 8);
+    return STATUS_SUCCESS;
+}
+
 // NtQuerySymbolicLinkObject(handle, UNICODE_STRING *target, ULONG *length)
 static uint32_t sys_query_symbolic_link_object(kernel *k)
 {
@@ -2066,16 +2084,26 @@ static uint32_t sys_adjust_privileges_token(kernel *k)
     return STATUS_SUCCESS;
 }
 
-// NtQueryInformationToken(handle, class, buffer, length, return length *): only TokenStatistics, and it describes an
-// impersonation token of SYSTEM, which is what the ALPC servers (running as SYSTEM) see.
+// NtQueryInformationToken(handle, class, buffer, length, return length *): TokenUser (the SYSTEM sid) and
+// TokenStatistics (an impersonation token of SYSTEM, which is what the ALPC servers see). The pseudo handles -4
+// (process token) and -6 (effective token) name the token of the calling process.
 static uint32_t sys_query_information_token(kernel *k)
 {
-    uint32_t buf = arg(2), len = arg(3), ret = arg(4);
-    object *o = ob_from_handle(arg(0));
+    static const uint8_t system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };    // S-1-5-18
+    uint32_t h = arg(0), cls = arg(1), buf = arg(2), len = arg(3), ret = arg(4);
+    object *o = (h == 0xfffffffcu || h == 0xfffffffau) ? NULL : ob_from_handle(h);
 
     (void)k;
-    if (!o || o->type != OB_TOKEN) return STATUS_INVALID_HANDLE;
-    if (arg(1) != 10) return STATUS_INVALID_INFO_CLASS;                  // TokenStatistics
+    if (h != 0xfffffffcu && h != 0xfffffffau && (!o || o->type != OB_TOKEN)) return STATUS_INVALID_HANDLE;
+    if (cls == 1) {                                                      // TokenUser: {Sid *, Attributes}, then the sid
+        if (len < 20 || !in_guest(buf, 20)) { if (ret && in_guest(ret, 4)) wr32(ret, 20); return 0xC0000023u; } // STATUS_BUFFER_TOO_SMALL
+        wr32(buf, buf + 8);
+        wr32(buf + 4, 0);
+        memcpy(K.cpu.mem + buf + 8, system_sid, sizeof system_sid);
+        if (ret && in_guest(ret, 4)) wr32(ret, 20);
+        return STATUS_SUCCESS;
+    }
+    if (cls != 10) return STATUS_INVALID_INFO_CLASS;                     // TokenStatistics
     if (len < 0x38 || !in_guest(buf, 0x38)) return 0xC0000004u;          // STATUS_INFO_LENGTH_MISMATCH
     memset(K.cpu.mem + buf, 0, 0x38);
     wr32(buf + 0x08, 0x3e7);                                             // AuthenticationId.LowPart: SYSTEM
@@ -3554,6 +3582,7 @@ static const svc_impl impls[] = {
     { "NtAlertThreadByThreadId", sys_alert_thread_by_thread_id },
     { "NtQueryLicenseValue", sys_status_object_name_not_found },
     { "NtSetEvent", sys_set_event },
+    { "NtQueryEvent", sys_query_event },
     { "NtResetEvent", sys_reset_event },
     { "NtClearEvent", sys_reset_event },
     { "NtOpenFile", sys_open_file },

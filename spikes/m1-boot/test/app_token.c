@@ -6,12 +6,16 @@ typedef void *HANDLE;
 __declspec(dllimport) NTSTATUS NtTerminateProcess(HANDLE process, NTSTATUS status);
 __declspec(dllimport) NTSTATUS NtOpenProcessToken(HANDLE process, unsigned access, HANDLE *token);
 __declspec(dllimport) NTSTATUS NtOpenProcessTokenEx(HANDLE process, unsigned access, unsigned attributes, HANDLE *token);
+__declspec(dllimport) NTSTATUS NtQueryInformationToken(HANDLE token, unsigned cls, void *buf, unsigned length, unsigned *return_length);
+__declspec(dllimport) NTSTATUS NtCreateEvent(HANDLE *h, unsigned access, void *oa, unsigned type, unsigned char initial);
+__declspec(dllimport) NTSTATUS NtQueryEvent(HANDLE h, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtAdjustPrivilegesToken(HANDLE token, unsigned char disable_all, void *new_state, unsigned length,
                                                        void *previous, unsigned *return_length);
 
 void app_main(void)
 {
-    HANDLE t1 = 0, t2 = 0, bad = 0;
+    HANDLE t1 = 0, t2 = 0, bad = 0, ev = 0;
+    unsigned tu[8], ei[2];
     unsigned char prev[16];
     unsigned retlen = 0;
     int ok = 1;
@@ -20,6 +24,16 @@ void app_main(void)
     ok = ok && NtOpenProcessTokenEx((HANDLE)-1, 0x28, 0x200, &t2) == 0 && t2 != 0;
     ok = ok && NtAdjustPrivilegesToken(t2, 0, 0, 16, prev, &retlen) == 0;
     ok = ok && NtOpenProcessToken((HANDLE)0x7777, 0x28, &bad) == (NTSTATUS)0xC0000008;   // STATUS_INVALID_HANDLE
+
+    // the pseudo handles -4 / -6 name the process token; TokenUser is S-1-5-18
+    ok = ok && NtQueryInformationToken((HANDLE)-4, 1, tu, sizeof tu, &retlen) == 0 && retlen == 20;
+    ok = ok && tu[0] == (unsigned)(unsigned long)&tu[2] && *(unsigned char *)&tu[2] == 1 && ((unsigned char *)&tu[2])[8] == 18;
+    ok = ok && NtQueryInformationToken((HANDLE)-6, 1, tu, sizeof tu, &retlen) == 0;
+    ok = ok && NtQueryInformationToken((HANDLE)0x7777, 1, tu, sizeof tu, &retlen) == (NTSTATUS)0xC0000008;
+
+    // NtQueryEvent: type and state
+    ok = ok && NtCreateEvent(&ev, 0x1f0003, 0, 1, 1) == 0;
+    ok = ok && NtQueryEvent(ev, 0, ei, 8, &retlen) == 0 && ei[0] == 1 && ei[1] == 1 && retlen == 8;
 
     NtTerminateProcess((HANDLE)-1, ok ? 42 : 1);
 }
