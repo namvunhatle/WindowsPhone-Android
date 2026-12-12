@@ -1953,7 +1953,6 @@ fail:
 static uint32_t sys_status_object_name_not_found(kernel *k) { (void)k; return STATUS_OBJECT_NAME_NOT_FOUND; }
 static uint32_t sys_status_not_supported(kernel *k) { (void)k; return 0xC00000BBu; }
 static uint32_t sys_status_not_found(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
-static uint32_t sys_status_no_token(kernel *k) { (void)k; return 0xC000007Cu; }
 
 // NtOpenThreadToken(thread, access, open as self, handle *): a token object exists, so code that impersonates an
 // ALPC client and then inspects its token can continue. The token's identity and groups are not modelled.
@@ -2069,6 +2068,20 @@ static int process_of_handle(uint32_t h)
     o = ob_from_handle(h);
     return o && o->type == OB_PROCESS ? (int)o->aux : -1;
 }
+
+// NtOpenProcessToken(process, access, handle *) and NtOpenProcessTokenEx(process, access, attributes, handle *): the
+// same token object as for threads, so RtlAcquirePrivilege/RtlAdjustPrivilege work for the current process. Failing
+// here (STATUS_NO_TOKEN) made the session's child smss report that status as its exit code, which the parent turns into
+// the 0xC000021A "initial session process terminated" hard error. Its identity is not modelled (see TokenStatistics).
+static uint32_t open_process_token(uint32_t handle_ptr)
+{
+    if (process_of_handle(arg(0)) < 0) return STATUS_INVALID_HANDLE;
+    if (!in_guest(handle_ptr, 4)) return STATUS_ACCESS_VIOLATION;
+    if (token_obj < 0) token_obj = ob_add(OB_TOKEN, "", NULL);
+    return put_handle(handle_ptr, token_obj);
+}
+static uint32_t sys_open_process_token(kernel *k) { (void)k; return open_process_token(arg(2)); }
+static uint32_t sys_open_process_token_ex(kernel *k) { (void)k; return open_process_token(arg(3)); }
 
 static uint32_t sys_query_information_process(kernel *k)
 {
@@ -3401,8 +3414,8 @@ static const svc_impl impls[] = {
     { "NtQueryInformationJobObject", sys_status_access_denied },
     { "NtOpenThreadToken", sys_open_thread_token },
     { "NtOpenThreadTokenEx", sys_open_thread_token },
-    { "NtOpenProcessToken", sys_status_no_token },
-    { "NtOpenProcessTokenEx", sys_status_no_token },
+    { "NtOpenProcessToken", sys_open_process_token },
+    { "NtOpenProcessTokenEx", sys_open_process_token_ex },
     { "NtCreateSemaphore", sys_create_semaphore },
     { "NtOpenSemaphore", sys_open_semaphore },
     { "NtReleaseSemaphore", sys_release_semaphore },

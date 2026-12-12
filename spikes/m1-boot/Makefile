@@ -49,13 +49,16 @@ build/test/alpc.exe: build/test/app_alpc.obj build/test/ntdll.dll
 build/test/waits.exe: build/test/app_waits.obj build/test/ntdll.dll
 	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_waits.obj build/test/ntdll.lib
 
+build/test/token.exe: build/test/app_token.obj build/test/ntdll.dll
+	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_token.obj build/test/ntdll.lib
+
 build/test/app_unimpl.obj: test/app_fake.c
 	mkdir -p build/test
 	$(CLANG) $(CL) -DUNIMPL -c $< -o $@
 build/test/unimpl.exe: build/test/app_unimpl.obj build/test/ntdll.dll
 	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_unimpl.obj build/test/ntdll.lib
 
-test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime-test build/test/app.exe build/test/unimpl.exe build/test/threads.exe build/test/alpc.exe build/test/waits.exe
+test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime-test build/test/app.exe build/test/unimpl.exe build/test/threads.exe build/test/alpc.exe build/test/waits.exe build/test/token.exe
 	build/hive-test
 	build/hostfs-test
 	build/ioq-test
@@ -69,6 +72,8 @@ test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime
 	@echo "ok: ALPC connect, accept, request and reply work between two threads"
 	build/nt-boot build/test waits.exe 2> build/test/waits.txt; test $$? -eq 42 || { cat build/test/waits.txt; false; }
 	@echo "ok: mutants, semaphores and multiple waits work"
+	build/nt-boot build/test token.exe 2> build/test/token.txt; test $$? -eq 42 || { cat build/test/token.txt; false; }
+	@echo "ok: the current process token opens and adjusts"
 	build/nt-boot build/test app.exe; test $$? -eq 42
 	@echo "ok: nt-boot ran the test program through the fake ntdll"
 .PHONY: test
