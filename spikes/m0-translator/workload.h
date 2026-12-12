@@ -63,11 +63,11 @@ static uint32_t w_mul64(uint32_t seed)
 {
     uint32_t s = seed;
     uint64_t acc = 0;
-    int64_t sacc = 0;
+    uint64_t sacc = 0; // unsigned: wraparound is defined
     for (int i = 0; i < 300; i++) {
         uint32_t a = xorshift(&s), b = xorshift(&s);
         acc += (uint64_t)a * b;
-        sacc += (int64_t)(int32_t)a * (int32_t)b;
+        sacc += (uint64_t)((int64_t)(int32_t)a * (int32_t)b);
         acc = (acc << 1) | (acc >> 63);
     }
     return (uint32_t)(acc >> 32) ^ (uint32_t)acc ^ (uint32_t)(sacc >> 32) ^ (uint32_t)sacc;
@@ -159,7 +159,7 @@ static uint32_t w_cond(uint32_t seed)
         int32_t a = (int32_t)xorshift(&s), b = (int32_t)xorshift(&s);
         int32_t mn = a < b ? a : b, mx = a > b ? a : b;
         uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
-        h += (uint32_t)(mx - mn) + (ua < ub ? 1u : 2u) + (uint32_t)(a < 0 ? -a : a);
+        h += (uint32_t)mx - (uint32_t)mn + (ua < ub ? 1u : 2u) + (a < 0 ? 0u - ua : ua);
         h ^= (ua >= ub) ? ub : ua;
         h += (uint32_t)((a ^ b) < 0) + (uint32_t)(mn == mx);
     }
