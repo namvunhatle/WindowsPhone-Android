@@ -1622,6 +1622,9 @@ static int range_free(uint32_t base, uint32_t size)
     const process *p = curp();
 
     if (!base || !in_guest(base, size)) return 0;
+    // The NtAllocateVirtualMemory arena is handed out later, so a view inside it would be overwritten (and would
+    // overwrite the process heap): only the space outside it is "free" for a fixed base.
+    if (base < HEAP_END && base + size > HEAP_START) return 0;
     for (int i = 0; i < p->nmods; i++)
         if (base < p->mods[i].base + p->mods[i].size && p->mods[i].base < base + size) return 0;
     for (int i = 0; i < nviews; i++)
