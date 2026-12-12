@@ -1,42 +1,51 @@
 # WindowsPhone-Android
 
-Chạy **Windows 10 Mobile** (ARM) trong một app Android thông thường — không root, không flash — theo hướng của [iDroid](https://github.com/tiann/iDroid): không emulate phần cứng, chỉ thay **kernel** bằng một chương trình userland.
+Run Windows 10 Mobile on Android, inside an ordinary app. No flashing. No root. No hardware emulation.
 
-> **Trạng thái: ý tưởng / nghiên cứu (M0).** Chưa có code chạy được. Máy mục tiêu: Nothing Phone 3 (Snapdragon 8s Gen 4). Xem [docs/plan.md](docs/plan.md) để biết hướng đi, rủi ro và lộ trình.
+> **Status: research (M0).** Nothing runs yet. Expect a long road: see the [plan](docs/plan.md).
+> This project contains no Microsoft software: you supply the firmware yourself.
 
-## Ý tưởng
+## Idea
 
-| iDroid (iOS) | Dự án này (W10M) |
+Inspired by [iDroid](https://github.com/tiann/iDroid), which runs iOS on Android by replacing only the kernel:
+
+| iDroid (iOS) | This project (Windows 10 Mobile) |
 | --- | --- |
-| `ikernel` đóng vai XNU | `ntkernel` đóng vai NT (`ntoskrnl` + `win32k`) |
-| Bắt `svc #0x80` bằng `seccomp` | Bắt `svc #0` (NT syscall) bằng `seccomp`/ptrace |
-| Dùng nguyên dyld shared cache của Apple | Dùng nguyên `ntdll.dll`, `kernelbase.dll`, ... từ firmware W10M |
-| Firmware tải từ server Apple | Firmware (FFU) do **người dùng tự cung cấp**; repo không chứa code/binary của Microsoft |
+| `ikernel` plays XNU | `ntkernel` plays the NT kernel (`ntoskrnl` + `win32k`) |
+| Traps `svc #0x80` with `seccomp` | Traps NT system calls |
+| Runs Apple's own dyld shared cache | Runs Microsoft's own `ntdll.dll`, `kernelbase.dll`, ... from the firmware |
+| Firmware downloaded from Apple | Firmware (FFU) supplied by the user |
 
-## Khác biệt khó so với iOS
+## What is different from iOS
 
-1. **Userland của W10M là ARM32 (Thumb-2)**, nhiều SoC Android mới đã bỏ AArch32 → cần fallback bằng CPU translator.
-2. **NT lớn hơn nhiều**: ~500 syscall `Nt*` + ~1000+ syscall `win32k` (`NtUser*`/`NtGdi*`), ALPC, registry hive, session manager, driver model.
-3. Không có hệ sinh thái dev/doc đầy đủ như iOS-side của iDroid; phải dựa vào tài liệu công khai và reverse-engineering clean-room.
+- **The guest is ARM32.** Windows 10 Mobile user space is Thumb-2. Current Android SoCs (Armv9 cores) cannot run AArch32, so an ARM32-to-arm64 translator is required.
+- **NT is large.** Roughly 500 `Nt*` and 1000+ `win32k` system calls, plus ALPC, the registry and the session manager, all of which `ntkernel` must provide.
+- **No kernel-mode drivers.** Hardware is described to the guest, not emulated.
 
-## Cấu trúc dự kiến
+## Target
 
-```
-app/        Android app (Kotlin) — UI, input, audio, quản lý firmware
-ntkernel/   Kernel NT thay thế (C++20, arm64)
-tools/      Công cụ chuẩn bị firmware (FFU -> rootfs)
-docs/       Kế hoạch, kiến trúc, ghi chú reverse
-spikes/     Thí nghiệm feasibility (M0)
-```
+| | |
+| --- | --- |
+| Device | Nothing Phone 3 (Snapdragon 8s Gen 4), Android 15 |
+| Guest | Windows 10 Mobile build 15254 (ARM32) |
+| First goal | [M0](docs/plan.md#m0--feasibility-spike): an ARM32 PE executable making an NT system call |
 
-## Pháp lý
+## Documentation
 
-Không phân phối phần mềm của Microsoft. Firmware phải do người dùng cung cấp. Đóng góp theo quy tắc **clean-room** (không dùng code Windows bị rò rỉ).
+| Document | Contents |
+| --- | --- |
+| [docs/plan.md](docs/plan.md) | Approach, workstreams, milestones and open questions |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Commit convention, clean-room policy, releases |
+| [SECURITY.md](SECURITY.md) | Reporting vulnerabilities |
+
+## Legal
+
+No Microsoft code or binaries are distributed; firmware is supplied by the user and processed on the device. Contributions follow a clean-room policy ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). Xem [CONTRIBUTING.md](CONTRIBUTING.md) cho commit convention, clean-room policy và quy trình PR.
+[GPL-3.0-or-later](LICENSE).
 
 ## Credits
 
-- Ý tưởng kiến trúc: [iDroid](https://github.com/tiann/iDroid) (GPL-3.0) — chưa sao chép code; nếu sau này tái dùng, ghi rõ ở đây.
+- Architecture inspired by [iDroid](https://github.com/tiann/iDroid) (GPL-3.0). No code reused so far; any reuse will be listed here.

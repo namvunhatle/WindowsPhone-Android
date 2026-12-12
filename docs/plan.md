@@ -1,43 +1,70 @@
-# Kế hoạch & feasibility
+# Plan
 
-## Vì sao iDroid làm được, và W10M khác chỗ nào
+## Approach
 
-iDroid chạy được vì iOS và Android **cùng arm64**: chỉ cần thay kernel (bắt syscall, trả lời thay XNU). Với W10M:
+Replace only the kernel, as iDroid does. A native `ntkernel` loads the real user-mode components from the firmware (`ntdll.dll`, `smss.exe`, `csrss.exe`, ...) and answers their system calls. Because the guest is ARM32 and the target CPU has no AArch32, guest code runs under a binary translator.
 
-- **ISA**: userland W10M là **ARM32**. Cần CPU hỗ trợ AArch32 ở EL0 (kernel Linux `CONFIG_COMPAT`). Máy Android 64-bit-only (nhiều dòng 2023+) không chạy được → cần dynamic binary translator (đề xuất: tự viết nhỏ, hoặc nhúng QEMU user-mode) làm đường fallback.
-- **Kernel API**: phải hiện thực lại `ntoskrnl` (Nt*/Zw*, object manager, memory manager, ALPC, registry, I/O) và `win32k` (windowing, GDI, input) — phần lớn shell W10M (Start, XAML, Composition) phụ thuộc win32k/DWM.
-- **Driver kernel-mode** (`.sys`) không chạy được → phải thay bằng các "thiết bị mô tả sẵn" (display, touch, audio, network) như iDroid làm với IOKit.
-- **Boot chain** (UEFI/Windows Boot Manager) bỏ qua: `ntkernel` nạp thẳng `smss.exe` rồi `csrss`/`wininit`/`services`.
+Fallback if M0 fails: full-system emulation (QEMU TCG), slower but needs no NT reimplementation.
 
-## Phương án
+## Workstreams
 
-| | A. NT personality (kiểu iDroid) — **đề xuất** | B. Full-system emulation (QEMU/TCG) |
+| # | Workstream | Scope |
 | --- | --- | --- |
-| Tốc độ | Phụ thuộc translator ARM32 (Nothing Phone 3 không có AArch32) | Chậm (TCG) hoặc cần KVM (không có trên app thường) |
-| Độ khó | Rất cao (viết lại NT) | Thấp hơn về kernel, nhưng cần board/driver W10M boot được |
-| Không root | Có | Có (nhưng chậm) |
+| 1 | **Translator** (`translator/`) | ARM/Thumb-2 interpreter, then JIT: integer, VFP/NEON, atomics, exceptions, TLS, self-modifying code |
+| 2 | **PE loader** | PE/COFF ARMNT, relocations, imports, delay-load, `KnownDlls`, `PEB`/`TEB` setup |
+| 3 | **ntkernel core** (`ntkernel/`) | Object manager and handles, processes and threads, virtual memory and sections, synchronization, APC and exceptions, timers, files, registry, ALPC, security tokens |
+| 4 | **System boot** | `smss` → `csrss` → `wininit` → `services` → `lsass`; session and desktop setup |
+| 5 | **Firmware tool** (`tools/fwprep/`) | FFU parsing, NTFS read, registry hive read/patch, rootfs and Data layout, boot-time patches |
+| 6 | **Graphics and input** | `win32k` replacement (`NtUser*`, `NtGdi*`), Composition/DWM, display link, touch, keys, sensors, audio |
+| 7 | **Android app** (`app/`) | Setup flow, firmware import, process hosting, screen, input, logs |
+| 8 | **Shell and apps** | Start, Action Center, XAML, UWP (`.appx`) packages, networking |
+| 9 | **Tooling and tests** | Syscall tracer, conformance tests, translator test corpus, CI, release |
 
-Chọn **A**, giữ **B** làm đường kiểm chứng (so sánh hành vi với kernel thật).
+Out of scope: telephony and cellular, Windows Phone 8.x, x86/x64 guests.
 
-## Lộ trình
+## Milestones
 
-- **M0 — Spike trên Nothing Phone 3 (gate quyết định)**
-  Máy mục tiêu: Snapdragon 8s Gen 4 (Cortex-X4 + A720 + A520, Armv9.2), Adreno 825, Android 15 (kernel 6.6).
-  Các core Armv9 này **không có AArch32 ở EL0** (cần xác nhận trên máy), nên **bắt buộc có translator ARM32 → arm64**; không có đường native.
-  1. **M0.1 — Xác nhận môi trường** (`spikes/m0-probe`): đọc `/proc/cpuinfo`, thử chạy binary armv7 tĩnh (kỳ vọng: `Exec format error`), kiểm tra `seccomp` (user-notif / `SECCOMP_RET_TRAP`), `mmap` PROT_EXEC trong app sandbox, giới hạn phantom process. Kết quả ghi vào `docs/m0-results.md`.
-  2. **M0.2 — Translator tối thiểu** (`spikes/m0-translator`): interpreter ARM/Thumb-2 (integer, branch, load/store, `svc`) chạy một ELF armv7 tĩnh "hello"; đo tốc độ. Chưa cần JIT.
-  3. **M0.3 — PE loader**: parse PE/COFF ARMNT (Thumb-2), map section, xử lý relocation + import; nạp `ntdll.dll` thật từ firmware do người dùng cung cấp.
-  4. **M0.4 — Syscall đầu tiên**: translator bắt `svc` kiểu NT, `ntkernel` trả lời `NtWriteFile` / `NtTerminateProcess`; chạy một exe ARM32 tự build in ra chuỗi.
-  - **Tiêu chí qua cổng**: M0.4 chạy được trên Nothing Phone 3 và interpreter đủ nhanh (ước lượng ≥ 50–100× chậm hơn native là chấp nhận được cho giai đoạn đầu; mục tiêu cuối là JIT ≤ 3–5×). Nếu không → chuyển phương án B hoặc dừng.
-  - **Rủi ro chính**: hiệu năng translator (shell XAML/Composition nặng), JIT bị hạn chế bởi W^X/SELinux của app (cần kiểm tra ở M0.1), MTE/PAC bật mặc định trên Armv9.
-- **M1 — Console userland**: `smss`, `cmd.exe` chạy được; object manager, handle table, section/VM, file system map vào thư mục app.
-- **M2 — Services**: registry hive, ALPC, `csrss`, `wininit`, `services.exe`.
-- **M3 — Graphics/Input**: framebuffer + `win32k` tối thiểu, touch → input, audio.
-- **M4 — Shell**: Start screen / Action Center khởi động được.
-- **M5 — Ứng dụng**: cài `.appx`/`.xap`, mạng, GPU (Vulkan).
+### M0 — Feasibility spike
 
-## Việc cần quyết định sớm
+Target: Nothing Phone 3 (Cortex-X4/A720/A520, Armv9.2, Adreno 825, Android 15, kernel 6.6). Its cores are expected to lack AArch32 at EL0, so a translator is mandatory; to be confirmed on the device.
 
-1. ~~License~~: GPL-3.0-or-later (đã chọn).
-2. ~~Thiết bị mục tiêu~~: Nothing Phone 3 (đã chọn).
-3. Nguồn firmware chính thức người dùng dùng (FFU Lumia/Windows 10 Mobile build cuối 15254).
+- [ ] **M0.1 Probe** (`spikes/m0-probe`): CPU features, running a static armv7 binary (expect `Exec format error`), `seccomp` modes, executable `mmap` inside the app sandbox, phantom-process limits. Results in `docs/m0-results.md`.
+- [ ] **M0.2 Translator** (`spikes/m0-translator`): Thumb-2 interpreter running a static armv7 "hello"; measure speed.
+- [ ] **M0.3 PE loader**: map a PE/ARMNT image and `ntdll.dll` from user-supplied firmware.
+- [ ] **M0.4 First syscall**: an ARM32 test `.exe` prints a string through `NtWriteFile` and exits through `NtTerminateProcess`, served by `ntkernel`.
+
+**Gate:** M0.4 runs on the Nothing Phone 3 and the interpreter's slowdown is acceptable (target: JIT within 3–5× of native). Otherwise switch to the fallback or stop.
+
+### M1 — Console user space
+
+`smss.exe` and `cmd.exe` run. Object manager, handles, sections, threads, file system mapped to the app directory. Syscall tracer and test suite exist.
+
+### M2 — Services
+
+Registry hives, ALPC, `csrss`, `wininit`, `services.exe` start and stay up. JIT replaces the interpreter on hot paths.
+
+### M3 — Graphics and input
+
+Framebuffer and a minimal `win32k`: windows, GDI, touch and key input, audio. First pixels on screen.
+
+### M4 — Shell
+
+Start screen and Action Center boot to an interactive state. Composition on the GPU (Vulkan) if the CPU path is too slow.
+
+### M5 — Apps
+
+`.appx` installation, networking, sensors, stability and performance work.
+
+## Risks
+
+- **Translator speed**: XAML and Composition are heavy; may need a full JIT and GPU offload.
+- **JIT permissions**: W^X and SELinux in an app sandbox; verified in M0.1.
+- **`win32k` size**: the largest single piece; may need to start from a headless subset.
+- **Armv9 features**: MTE and pointer authentication may be on by default for app processes.
+- **Firmware**: Windows 10 Mobile is out of support; availability and licensing of FFU images is the user's responsibility.
+
+## Open questions
+
+1. Interpreter first or JIT first? (Plan: interpreter in M0, JIT from M2.)
+2. Translator written from scratch or built on an existing GPL-compatible one?
+3. Which FFU image(s) to validate against?
