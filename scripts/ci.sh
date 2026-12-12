@@ -63,6 +63,10 @@ else
   echo "warn: clang or lld missing, skipping spikes/m0-translator"
 fi
 
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/test_ffu_extract.py
+fi
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
