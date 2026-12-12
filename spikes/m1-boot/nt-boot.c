@@ -600,6 +600,13 @@ static uint32_t sys_create_directory_object(kernel *k)
     (void)k;
     if (st) return st;
     if (ob_find(path) >= 0) {
+        // OBJ_OPENIF (0x80) opens the existing directory and says so with STATUS_OBJECT_NAME_EXISTS, as the kernel does.
+        if (in_guest(arg(2), 16) && (rd32(arg(2) + 12) & 0x80u) && objs[ob_find(path)].type == OB_DIR) {
+            uint32_t r = put_handle(arg(0), ob_find(path));
+
+            fprintf(stderr, "nt-boot: NtCreateDirectoryObject \"%s\" (exists, opened)\n", path);
+            return r ? r : 0x40000000u;
+        }
         fprintf(stderr, "nt-boot: NtCreateDirectoryObject \"%s\" (collision)\n", path);
         return 0xC0000035u; // STATUS_OBJECT_NAME_COLLISION
     }

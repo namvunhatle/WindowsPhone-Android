@@ -9,6 +9,7 @@ __declspec(dllimport) NTSTATUS NtOpenProcessTokenEx(HANDLE process, unsigned acc
 __declspec(dllimport) NTSTATUS NtQueryInformationToken(HANDLE token, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtCreateEvent(HANDLE *h, unsigned access, void *oa, unsigned type, unsigned char initial);
 __declspec(dllimport) NTSTATUS NtQueryEvent(HANDLE h, unsigned cls, void *buf, unsigned length, unsigned *return_length);
+__declspec(dllimport) NTSTATUS NtCreateDirectoryObject(HANDLE *h, unsigned access, void *oa);
 __declspec(dllimport) NTSTATUS NtAdjustPrivilegesToken(HANDLE token, unsigned char disable_all, void *new_state, unsigned length,
                                                        void *previous, unsigned *return_length);
 
@@ -34,6 +35,19 @@ void app_main(void)
     // NtQueryEvent: type and state
     ok = ok && NtCreateEvent(&ev, 0x1f0003, 0, 1, 1) == 0;
     ok = ok && NtQueryEvent(ev, 0, ei, 8, &retlen) == 0 && ei[0] == 1 && ei[1] == 1 && retlen == 8;
+
+    // a second create of the same directory collides, unless OBJ_OPENIF is set (then: opened, STATUS_OBJECT_NAME_EXISTS)
+    {
+        static const unsigned short name[] = { '\\', 'T', 'e', 's', 't', 'D', 'i', 'r' };
+        struct { unsigned short len, max; const unsigned short *buf; } us = { sizeof name, sizeof name, name };
+        struct { unsigned len; HANDLE root; void *name; unsigned attr; void *sd, *qos; } oa = { 24, 0, &us, 0x40, 0, 0 };
+        HANDLE d1 = 0, d2 = 0, d3 = 0;
+
+        ok = ok && NtCreateDirectoryObject(&d1, 0xf000f, &oa) == 0;
+        ok = ok && NtCreateDirectoryObject(&d2, 0xf000f, &oa) == (NTSTATUS)0xC0000035;
+        oa.attr = 0xc0;
+        ok = ok && NtCreateDirectoryObject(&d3, 0xf000f, &oa) == 0x40000000 && d3 != 0;
+    }
 
     NtTerminateProcess((HANDLE)-1, ok ? 42 : 1);
 }
