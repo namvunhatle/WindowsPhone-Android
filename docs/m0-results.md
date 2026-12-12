@@ -52,6 +52,17 @@ Source: [spikes/m0-translator](../spikes/m0-translator). `make bench` runs the s
 | Where | Native | Interpreter | Slowdown | Guest speed |
 | --- | --- | --- | --- | --- |
 | x86_64 Xeon host, 4 cores (reference only, 3 runs, 2026-12-12) | 0.0101 s | 1.12 s | 107-112x | 93 MIPS |
-| Nothing Phone 3, app context | pending | pending | pending | pending |
+| Nothing Phone 3, Termux (`untrusted_app`), clang -O2, 2026-12-12 | 0.0144 s | 1.017 s | 71x | 102 MIPS |
 
-The host row only shows the interpreter is working; the number that matters is the device row. The interpreter decodes every instruction each time and has no translation cache, so it is a lower bound on what the M2 JIT must beat.
+The host row only shows the interpreter is working; the number that matters is the device row. One run on the device; output matches native. The interpreter is ~71x slower than native there, against the 3-5x target for the JIT. The interpreter decodes every instruction each time and has no translation cache, so it is a lower bound on what the M2 JIT must beat.
+
+## M0.4 First NT system call
+
+Source: [spikes/m0-nt](../spikes/m0-nt). `nt-run hello-nt.exe` loads an ARM32 PE and a stand-in `ntdll.dll`, runs them in the interpreter and serves `NtWriteFile` and `NtTerminateProcess`.
+
+| Where | Result |
+| --- | --- |
+| x86_64 host (`make test`, CI) | prints `hello from NT`, exit 42 |
+| Nothing Phone 3, Termux (`untrusted_app`) | prints `hello from NT`, exit 42 |
+
+On the device the binaries were built in Termux with its own clang: a static glibc `static-pie` build fails there (`Could not find a PHDR`) because Termux starts executables through the Android linker. Service numbers are the spike's own, and the real `ntdll.dll` is not run yet.
