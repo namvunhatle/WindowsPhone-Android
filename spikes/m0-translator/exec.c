@@ -309,6 +309,24 @@ static thumb_step exec_mem(ctx *x)
         if (!mem_write(c, addr, 4, c->r[d->rd]) || !mem_write(c, addr + 4, 4, c->r[d->rs])) return STEP_MEM_FAULT;
         if (d->wb) c->r[d->rn] = off_addr;
         return STEP_OK;
+    case T_LDREXD: {
+        uint32_t v2;
+        if (!mem_read(c, base, 4, &v) || !mem_read(c, base + 4, 4, &v2)) return STEP_MEM_FAULT;
+        c->excl_valid = 1;
+        c->excl_addr = base;
+        c->r[d->rd] = v;
+        c->r[d->rs] = v2;
+        return STEP_OK;
+    }
+    case T_STREXD:
+        if (c->excl_valid && c->excl_addr == base) {
+            if (!mem_write(c, base, 4, c->r[d->rm]) || !mem_write(c, base + 4, 4, c->r[d->rs])) return STEP_MEM_FAULT;
+            c->r[d->rd] = 0;
+        } else {
+            c->r[d->rd] = 1;
+        }
+        c->excl_valid = 0;
+        return STEP_OK;
     case T_LDREX: case T_LDREXB: case T_LDREXH:
         addr = base + d->imm;
         if (!mem_read(c, addr, size, &v)) return STEP_MEM_FAULT;
@@ -327,6 +345,138 @@ static thumb_step exec_mem(ctx *x)
         c->excl_valid = 0;
         return STEP_OK;
     }
+}
+
+// ---- DSP extension ---------------------------------------------------------------------------
+
+static int32_t sat32(int64_t v, uint8_t *q)
+{
+    if (v > INT32_MAX) { *q = 1; return INT32_MAX; }
+    if (v < INT32_MIN) { *q = 1; return INT32_MIN; }
+    return (int32_t)v;
+}
+
+static uint32_t sat_signed(int64_t v, unsigned bits, uint8_t *q)
+{
+    int64_t hi = ((int64_t)1 << (bits - 1)) - 1, lo = -hi - 1;
+    if (v > hi) { *q = 1; v = hi; }
+    else if (v < lo) { *q = 1; v = lo; }
+    return (uint32_t)v;
+}
+
+static uint32_t sat_unsigned(int64_t v, unsigned bits, uint8_t *q)
+{
+    int64_t hi = ((int64_t)1 << bits) - 1;
+    if (v > hi) { *q = 1; v = hi; }
+    else if (v < 0) { *q = 1; v = 0; }
+    return (uint32_t)v;
+}
+
+static int16_t half(uint32_t v, unsigned hi) { return (int16_t)(hi ? v >> 16 : v & 0xffff); }
+
+// Parallel add/subtract. op: 0 add8, 1 add16, 2 asx, 4 sub8, 5 sub16, 6 sax. kind: 0 s, 1 q, 2 sh, 4 u, 5 uq, 6 uh.
+static void exec_parallel(thumb_cpu *c, const thumb_insn *d)
+{
+    unsigned op = d->imm >> 8, kind = d->imm & 0xff, w = (op == 0 || op == 4) ? 8 : 16, lanes = 32 / w, ge = 0;
+    int is_signed = kind < 4;
+    uint32_t n = c->r[d->rn], m = c->r[d->rm], r = 0, mask = (1u << w) - 1;
+
+    for (unsigned i = 0; i < lanes; i++) {
+        unsigned mi = (op == 2 || op == 6) ? i ^ 1 : i; // asx and sax pair opposite halves
+        int sub = op >= 4;
+        int64_t a = (n >> (i * w)) & mask, b = (m >> (mi * w)) & mask, res;
+
+        if (op == 2) sub = i == 0;           // asx: low half subtracts, high half adds
+        if (op == 6) sub = i == 1;           // sax: high half subtracts, low half adds
+        if (is_signed) {
+            if (a >> (w - 1)) a -= (int64_t)1 << w;
+            if (b >> (w - 1)) b -= (int64_t)1 << w;
+        }
+        res = sub ? a - b : a + b;
+        if (kind == 0 || kind == 4) {
+            if ((is_signed && res >= 0) || (!is_signed && (sub ? res >= 0 : res >= ((int64_t)1 << w)))) ge |= (w == 8 ? 1u << i : 3u << (2 * i));
+        } else if (kind == 1) {
+            res = (int64_t)(int32_t)sat_signed(res, w, &c->q);
+            if (w == 16) res = (int16_t)res;
+        } else if (kind == 5) {
+            res = sat_unsigned(res, w, &c->q);
+        } else {
+            res >>= 1; // sh, uh: halving
+        }
+        r |= ((uint32_t)res & mask) << (i * w);
+    }
+    if (kind == 0 || kind == 4) c->ge = (uint8_t)ge;
+    c->r[d->rd] = r;
+}
+
+static thumb_step exec_dsp(ctx *x)
+{
+    thumb_cpu *c = x->c;
+    const thumb_insn *d = x->d;
+    uint32_t n = c->r[d->rn], m = c->r[d->rm], r = 0;
+    int64_t p;
+    unsigned sel = d->imm & 3;
+
+    switch (d->op) {
+    case T_PAR: exec_parallel(c, d); return STEP_OK;
+    case T_SEL:
+        for (unsigned i = 0; i < 4; i++) r |= (((c->ge >> i) & 1 ? n : m) & (0xffu << (8 * i)));
+        break;
+    case T_QADD: r = (uint32_t)sat32((int64_t)(int32_t)m + (int32_t)n, &c->q); break;
+    case T_QSUB: r = (uint32_t)sat32((int64_t)(int32_t)m - (int32_t)n, &c->q); break;
+    case T_QDADD: r = (uint32_t)sat32((int64_t)(int32_t)m + sat32(2 * (int64_t)(int32_t)n, &c->q), &c->q); break;
+    case T_QDSUB: r = (uint32_t)sat32((int64_t)(int32_t)m - sat32(2 * (int64_t)(int32_t)n, &c->q), &c->q); break;
+    case T_SSAT: case T_USAT: {
+        int64_t v = d->sh == SH_ASR ? (int64_t)(int32_t)n >> (d->imm >= 32 ? 31 : d->imm) : (int64_t)(int32_t)(n << d->imm);
+        r = d->op == T_SSAT ? sat_signed(v, d->shamt, &c->q) : sat_unsigned(v, d->shamt, &c->q);
+        break;
+    }
+    case T_SMULXY: // imm bit 1 selects the top half of Rn, bit 0 the top half of Rm
+        p = (int64_t)half(n, sel >> 1) * half(m, sel & 1);
+        if (d->rs != 15) p += (int32_t)c->r[d->rs];
+        if (p != (int32_t)p) c->q = 1;
+        r = (uint32_t)p;
+        break;
+    case T_SMULWY:
+        p = ((int64_t)(int32_t)n * half(m, d->imm & 1)) >> 16;
+        if (d->rs != 15) p += (int32_t)c->r[d->rs];
+        if (p != (int32_t)p) c->q = 1;
+        r = (uint32_t)p;
+        break;
+    case T_SMUAD: case T_SMUSD: {
+        uint32_t mm = (d->imm & 1) ? (m >> 16) | (m << 16) : m;
+        p = (int64_t)half(n, 0) * half(mm, 0);
+        p = d->op == T_SMUAD ? p + (int64_t)half(n, 1) * half(mm, 1) : p - (int64_t)half(n, 1) * half(mm, 1);
+        if (d->rs != 15) p += (int32_t)c->r[d->rs];
+        if (p != (int32_t)p) c->q = 1;
+        r = (uint32_t)p;
+        break;
+    }
+    case T_SMMUL: case T_SMMLS: {
+        int64_t acc = d->rs != 15 ? (int64_t)(int32_t)c->r[d->rs] << 32 : 0;
+        p = (int64_t)(int32_t)n * (int32_t)m;
+        p = d->op == T_SMMLS ? acc - p : acc + p;
+        if (d->imm & 1) p += 0x80000000ll;
+        r = (uint32_t)(p >> 32);
+        break;
+    }
+    case T_USAD8:
+        for (unsigned i = 0; i < 4; i++) {
+            int a = (n >> (8 * i)) & 0xff, b = (m >> (8 * i)) & 0xff;
+            r += (uint32_t)(a > b ? a - b : b - a);
+        }
+        if (d->rs != 15) r += c->r[d->rs];
+        break;
+    default: { // T_SMLALXY: RdHi = rd, RdLo = rs
+        int64_t acc = (int64_t)(((uint64_t)c->r[d->rd] << 32) | c->r[d->rs]);
+        acc += (int64_t)half(n, sel >> 1) * half(m, sel & 1);
+        c->r[d->rs] = (uint32_t)acc;
+        c->r[d->rd] = (uint32_t)((uint64_t)acc >> 32);
+        return STEP_OK;
+    }
+    }
+    c->r[d->rd] = r;
+    return STEP_OK;
 }
 
 static thumb_step exec_multiple(ctx *x)
@@ -369,9 +519,103 @@ static thumb_step execute(ctx *x)
     case T_B: case T_BL: case T_BX: case T_BLX: case T_CBZ: case T_CBNZ: case T_TBB: case T_TBH: case T_IT:
     case T_SVC:
         return exec_branch(x);
+    case T_PAR: case T_SEL: case T_QADD: case T_QSUB: case T_QDADD: case T_QDSUB: case T_SSAT: case T_USAT:
+    case T_SMULXY: case T_SMULWY: case T_SMUAD: case T_SMUSD: case T_SMMUL: case T_SMMLS: case T_USAD8: case T_SMLALXY:
+        return exec_dsp(x);
     case T_LDM: case T_STM: return exec_multiple(x);
     case T_CLREX: x->c->excl_valid = 0; return STEP_OK;
     case T_NOP: return STEP_OK;
+    case T_VLD1: case T_VST1: {
+        thumb_cpu *c = x->c;
+        uint32_t a = c->r[d->rn], bytes = 8u * d->rs;
+
+        if ((uint64_t)a + bytes > c->mem_size) { c->fault_addr = a; return STEP_MEM_FAULT; }
+        for (unsigned i = 0; i < d->rs; i++) {
+            if (d->op == T_VLD1) memcpy(&c->d[d->imm + i], c->mem + a + 8 * i, 8);
+            else memcpy(c->mem + a + 8 * i, &c->d[d->imm + i], 8);
+        }
+        if (d->rm == 13) c->r[d->rn] = a + bytes;
+        else if (d->rm != 15) c->r[d->rn] = a + c->r[d->rm];
+        return STEP_OK;
+    }
+    case T_VLDL: case T_VSTL: case T_VLDA: {
+        thumb_cpu *c = x->c;
+        uint32_t a = c->r[d->rn], es = 1u << d->sh, bytes = es * d->rs;
+
+        if ((uint64_t)a + bytes > c->mem_size) { c->fault_addr = a; return STEP_MEM_FAULT; }
+        for (unsigned i = 0; i < d->rs; i++) {
+            uint32_t addr = a + es * i;
+
+            if (d->op == T_VLDA) {
+                unsigned first = d->rs == 1 ? 0 : i, count = d->rs == 1 ? d->list : 1;
+
+                for (unsigned r = 0; r < count; r++) {
+                    uint8_t *reg = (uint8_t *)&c->d[d->imm + (d->rs == 1 ? r : first * d->s)];
+                    for (unsigned l = 0; l < 8 / es; l++) memcpy(reg + l * es, c->mem + addr, es);
+                }
+            } else {
+                uint8_t *reg = (uint8_t *)&c->d[d->imm + i * d->s] + d->shamt * es;
+                if (d->op == T_VLDL) memcpy(reg, c->mem + addr, es);
+                else memcpy(c->mem + addr, reg, es);
+            }
+        }
+        if (d->rm == 13) c->r[d->rn] = a + bytes;
+        else if (d->rm != 15) c->r[d->rn] = a + c->r[d->rm];
+        return STEP_OK;
+    }
+    case T_MRS: {
+        thumb_cpu *c = x->c;
+        c->r[d->rd] = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28) |
+                      ((uint32_t)c->q << 27) | ((uint32_t)(c->ge & 15) << 16);
+        return STEP_OK;
+    }
+    case T_MSR: {
+        thumb_cpu *c = x->c;
+        uint32_t v = c->r[d->rn];
+        if (d->imm & 2) { c->n = (v >> 31) & 1; c->z = (v >> 30) & 1; c->c = (v >> 29) & 1; c->v = (v >> 28) & 1; c->q = (v >> 27) & 1; }
+        if (d->imm & 1) c->ge = (v >> 16) & 15;
+        return STEP_OK;
+    }
+    case T_MRC: case T_MCR: {
+        // Only the thread ID registers (c13, c0, opc2 2 = TPIDRURW, 3 = TPIDRURO) exist.
+        uint32_t reg = d->imm & 0xff0f; // opc1, crn, crm kept; opc2 handled below
+        unsigned opc2 = (d->imm >> 4) & 7;
+        thumb_cpu *c = x->c;
+
+        if (reg != 0x0d00 || (opc2 != 2 && opc2 != 3) || d->rd == 15) return STEP_UNSUPPORTED;
+        if (d->op == T_MRC) c->r[d->rd] = opc2 == 2 ? c->tpidrurw : c->tpidruro;
+        else if (opc2 == 2) c->tpidrurw = c->r[d->rd];
+        else return STEP_UNSUPPORTED; // TPIDRURO is read-only from user mode
+        return STEP_OK;
+    }
+    case T_VMRS: case T_VMSR: {
+        thumb_cpu *c = x->c;
+
+        if (d->op == T_VMRS) {
+            uint32_t v;
+
+            switch (d->imm) {
+            case 0: v = 0x410430f0; break;       // FPSID: ARM, VFPv4
+            case 1: v = c->fpscr; break;
+            case 6: v = 0x12111111; break;       // MVFR1
+            case 7: v = 0x10110222; break;       // MVFR0
+            case 8: v = c->fpexc; break;
+            default: return STEP_UNSUPPORTED;
+            }
+            if (d->rd == 15) { // vmrs APSR_nzcv, fpscr
+                if (d->imm != 1) return STEP_UNSUPPORTED;
+                c->n = (v >> 31) & 1; c->z = (v >> 30) & 1; c->c = (v >> 29) & 1; c->v = (v >> 28) & 1;
+            } else {
+                c->r[d->rd] = v;
+            }
+        } else {
+            if (d->rd == 15) return STEP_UNSUPPORTED;
+            if (d->imm == 1) c->fpscr = c->r[d->rd] & 0xf7ffff9f; // keep the writable bits
+            else if (d->imm == 8) c->fpexc = c->r[d->rd];
+            else return STEP_UNSUPPORTED;
+        }
+        return STEP_OK;
+    }
     case T_UNSUPPORTED: return STEP_UNSUPPORTED;
     default: return exec_mem(x);
     }

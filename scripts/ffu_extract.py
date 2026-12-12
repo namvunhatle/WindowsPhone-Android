@@ -19,7 +19,8 @@ import struct
 import subprocess
 import sys
 
-DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", "cmd.exe"]
+DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", "cmd.exe",
+        "c_1252.nls", "c_437.nls", "l_intl.nls"]  # the NLS tables ntdll expects the kernel to map (code pages and casing)
 
 
 class FfuError(Exception):

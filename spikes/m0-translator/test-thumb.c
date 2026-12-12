@@ -100,10 +100,17 @@ static const decode_case decode_cases[] = {
     D("bl #-0x100", 0xf7ff, 0xff80, C_IMM, .op = T_BL, .len = 4, .imm = (uint32_t)-0x100),
     D("nop.w", 0xf3af, 0x8000, 0, .op = T_NOP, .len = 4),
     D("dmb ish", 0xf3bf, 0x8f5b, 0, .op = T_NOP, .len = 4),
+    D("mrs r4, apsr", 0xf3ef, 0x8400, C_RD, .op = T_MRS, .len = 4, .rd = 4),
+    D("vld1.8 {d0-d3}, [r1]!", 0xf921, 0x020d, C_IMM, .op = T_VLD1, .len = 4, .imm = 0, .rn = 1, .rm = 13, .rs = 4),
     D("clrex", 0xf3bf, 0x8f2f, 0, .op = T_CLREX, .len = 4),
+    D("mrc p15, 0, r0, c13, c0, 2", 0xee1d, 0x0f50, C_RD | C_IMM, .op = T_MRC, .len = 4, .rd = 0, .imm = 0x0d20),
+    D("vmrs r3, fpscr", 0xeef1, 0x3a10, C_RD | C_IMM, .op = T_VMRS, .len = 4, .rd = 3, .imm = 1),
+    D("vmsr fpscr, r2", 0xeee1, 0x2a10, C_RD | C_IMM, .op = T_VMSR, .len = 4, .rd = 2, .imm = 1),
     D("vadd.f32 s0, s1, s2", 0xee30, 0x0a81, 0, .op = T_UNSUPPORTED, .len = 4),
-    D("mrs r0, apsr", 0xf3ef, 0x8000, 0, .op = T_UNSUPPORTED, .len = 4),
-    D("ssat r0, #8, r1", 0xf301, 0x0007, 0, .op = T_UNSUPPORTED, .len = 4),
+    D("mrs r0, apsr", 0xf3ef, 0x8000, C_RD, .op = T_MRS, .len = 4, .rd = 0),
+    D("msr apsr_nzcvq, r1", 0xf381, 0x8800, C_RN | C_IMM, .op = T_MSR, .len = 4, .rn = 1, .imm = 2),
+    D("ssat r0, #8, r1", 0xf301, 0x0007, C_RD | C_RN, .op = T_SSAT, .len = 4, .rd = 0, .rn = 1),
+    D("uqsub16 r2, r3, r2", 0xfad3, 0xf252, C_RD | C_RN | C_RM, .op = T_PAR, .len = 4, .rd = 2, .rn = 3, .rm = 2),
 };
 
 static void test_decoder(void)
@@ -332,8 +339,16 @@ static const exec_case exec_cases[] = {
   { "it ne; movne r0, #7; movs r1, #0", .code = {0xbf18, 0x2007, 0x2100}, .ncode = 3, .steps = 3, .in = {{2, 0x3}}, .flags_in = "Z", .out = {{2, 0x0}}, .flags_out = "Z", },
   { "vadd.f32 s0, s1, s2", .code = {0xee30, 0x0a81}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
   { "udf #1", .code = {0xde01}, .ncode = 1, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
-  { "mrs r0, apsr", .code = {0xf3ef, 0x8000}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
-  { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
+  { "mrs r0, apsr", .code = {0xf3ef, 0x8000}, .ncode = 2, .steps = 1, .flags_in = "NC", .out = {{1, 0xa0000000}}, .flags_out = "NC", },
+  { "msr apsr_nzcvq, r1", .code = {0xf381, 0x8800}, .ncode = 2, .steps = 1, .in = {{2, 0x50000000}}, .flags_out = "ZV", },
+  { "vld1.8 {d0-d1}, [r1]!", .code = {0xf921, 0x0a0d}, .ncode = 2, .steps = 1, .in = {{2, 0x1000}}, .out = {{2, 0x1010}}, .flags_out = "", .mem_in = {{0x1000, 0x11223344}}, },
+  { "vld4.8 {d0[0],d1[0],d2[0],d3[0]}, [r1]!; vst4.8 {...}, [r3]!", .code = {0xf9a1, 0x030d, 0xf983, 0x030d}, .ncode = 4, .steps = 2, .in = {{2, 0x1000}, {4, 0x2000}}, .out = {{2, 0x1004}, {4, 0x2004}}, .flags_out = "", .mem_in = {{0x1000, 0x04030201}}, .mem_out = {{0x2000, 0x04030201}}, },
+  { "vld1.8 {d0[]}, [r1]; vst1.8 {d0[3]}, [r3]; vld1.16 {d1[2]},[r1]", .code = {0xf9a1, 0x0c0f, 0xf983, 0x006f, 0xf9a1, 0x148f}, .ncode = 6, .steps = 3, .in = {{2, 0x1000}, {4, 0x2000}}, .flags_out = "", .mem_in = {{0x1000, 0x00000007}}, .mem_out = {{0x2000, 0x00000007}}, },
+  { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .in = {{2, 0x100}}, .out = {{1, 0x7f}}, .flags_out = "", },
+  { "ssat r0, #8, r1", .code = {0xf301, 0x0007}, .ncode = 2, .steps = 1, .in = {{2, 0xffffff00}}, .out = {{1, 0xffffff80}}, .flags_out = "", },
+  { "uqsub16 r2, r3, r2", .code = {0xfad3, 0xf252}, .ncode = 2, .steps = 1, .in = {{3, 0x20000}, {4, 0x10001}}, .out = {{3, 0x1}}, .flags_out = "", },
+  { "smulbb r0, r1, r2", .code = {0xfb11, 0xf002}, .ncode = 2, .steps = 1, .in = {{2, 0xffff0003}, {3, 0x5}}, .out = {{1, 0xf}}, .flags_out = "", },
+  { "smultt r0, r1, r2", .code = {0xfb11, 0xf032}, .ncode = 2, .steps = 1, .in = {{2, 0xfffe0003}, {3, 0x00030005}}, .out = {{1, 0xfffffffa}}, .flags_out = "", },
 };
 
 static const char *flag_string(const thumb_cpu *c)
@@ -426,12 +441,87 @@ static void test_executor_random(void)
     checks++;
 }
 
+// mcr/mrc p15 on the thread ID registers: TPIDRURW round trips, TPIDRURO is read-only, others are unsupported.
+static void test_cp15(void)
+{
+    static uint8_t mem[MEM_SIZE];
+    thumb_cpu c;
+    // mcr p15,0,r1,c13,c0,2 ; mrc p15,0,r2,c13,c0,2 ; mrc p15,0,r3,c13,c0,3 ; mcr p15,0,r1,c13,c0,3 ; mrc p15,0,r4,c1,c0,0
+    static const uint16_t code[] = { 0xee0d, 0x1f50, 0xee1d, 0x2f50, 0xee1d, 0x3f70, 0xee0d, 0x1f70, 0xee11, 0x4f10 };
+
+    memset(&c, 0, sizeof c);
+    memcpy(mem + CODE_ADDR, code, sizeof code);
+    c.mem = mem;
+    c.mem_size = sizeof mem;
+    c.r[15] = CODE_ADDR;
+    c.r[1] = 0x7ffde000;
+    c.tpidruro = 0x1234;
+    CHECK(thumb_run_one(&c) == STEP_OK && c.tpidrurw == 0x7ffde000, "mcr tpidrurw");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[2] == 0x7ffde000, "mrc tpidrurw");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[3] == 0x1234, "mrc tpidruro");
+    CHECK(thumb_run_one(&c) == STEP_UNSUPPORTED && c.r[15] == CODE_ADDR + 12, "mcr tpidruro is not allowed");
+    c.r[15] += 4;
+    CHECK(thumb_run_one(&c) == STEP_UNSUPPORTED, "other cp15 registers are unsupported");
+}
+
+// uadd8 sets GE, sel uses it; qadd saturates and sets Q.
+static void test_dsp(void)
+{
+    static uint8_t mem[MEM_SIZE];
+    thumb_cpu c;
+    // uadd8 r0, r1, r2 ; sel r3, r4, r5 ; qadd r6, r7, r8 (Rd = Rm + Rn, Rm = r7, Rn = r8)
+    static const uint16_t code[] = { 0xfa81, 0xf042, 0xfaa4, 0xf385, 0xfa88, 0xf687 };
+
+    memset(&c, 0, sizeof c);
+    memcpy(mem + CODE_ADDR, code, sizeof code);
+    c.mem = mem;
+    c.mem_size = sizeof mem;
+    c.r[15] = CODE_ADDR;
+    c.r[1] = 0x01ff0280;
+    c.r[2] = 0x01010101;
+    c.r[4] = 0xaaaaaaaa;
+    c.r[5] = 0x55555555;
+    c.r[7] = 0x7fffffff;
+    c.r[8] = 1;
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[0] == 0x02000381 && c.ge == 4, "uadd8 result %08x ge %x", c.r[0], c.ge);
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[3] == 0x55aa5555, "sel %08x", c.r[3]);
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[6] == 0x7fffffff && c.q == 1, "qadd saturates and sets Q");
+}
+
+// ldrexd r6, r7, [r0] ; strexd r2, r4, r5, [r0] ; strexd r3, r4, r5, [r0]
+static void test_exclusive_dword(void)
+{
+    static uint8_t mem[MEM_SIZE];
+    thumb_cpu c;
+    static const uint16_t code[] = { 0xe8d0, 0x677f, 0xe8c0, 0x4572, 0xe8c0, 0x4573 };
+    uint32_t lo, hi;
+
+    memset(&c, 0, sizeof c);
+    memcpy(mem + CODE_ADDR, code, sizeof code);
+    c.mem = mem;
+    c.mem_size = sizeof mem;
+    c.r[15] = CODE_ADDR;
+    c.r[0] = 0x2000;
+    c.r[4] = 0x11111111;
+    c.r[5] = 0x22222222;
+    memcpy(mem + 0x2000, "\x78\x56\x34\x12\xf0\xde\xbc\x9a", 8);
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[6] == 0x12345678 && c.r[7] == 0x9abcdef0, "ldrexd");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[2] == 0, "strexd succeeds after ldrexd");
+    memcpy(&lo, mem + 0x2000, 4);
+    memcpy(&hi, mem + 0x2004, 4);
+    CHECK(lo == 0x11111111 && hi == 0x22222222, "strexd stored both words");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[3] == 1, "strexd fails without a monitor");
+}
+
 int main(void)
 {
     test_decoder();
     test_decoder_sweep();
     test_executor();
     test_executor_random();
+    test_cp15();
+    test_exclusive_dword();
+    test_dsp();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

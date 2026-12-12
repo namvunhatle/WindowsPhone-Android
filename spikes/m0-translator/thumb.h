@@ -15,12 +15,20 @@ enum thumb_op {
     T_CLZ, T_RBIT, T_REV, T_REV16, T_REVSH,
     T_SXTB, T_SXTH, T_UXTB, T_UXTH, T_SXTB16, T_UXTB16,         // rotate by `imm`; add rn when rn != 15
     T_MUL, T_MLA, T_MLS, T_UMULL, T_SMULL, T_UMLAL, T_SMLAL, T_UDIV, T_SDIV,
+    // DSP extension: parallel add/subtract (imm = op << 8 | kind), sel, saturating arithmetic, 16-bit multiplies.
+    T_PAR, T_SEL, T_QADD, T_QSUB, T_QDADD, T_QDSUB, T_SSAT, T_USAT,
+    T_SMULXY, T_SMULWY, T_SMUAD, T_SMUSD, T_SMMUL, T_SMMLS, T_USAD8, T_SMLALXY,
     // Branches.
     T_B, T_BL, T_BX, T_BLX, T_CBZ, T_CBNZ, T_TBB, T_TBH, T_IT, T_SVC,
     // Memory.
     T_LDR, T_LDRB, T_LDRH, T_LDRSB, T_LDRSH, T_STR, T_STRB, T_STRH, T_LDRD, T_STRD,
     T_LDM, T_STM,
-    T_LDREX, T_LDREXB, T_LDREXH, T_STREX, T_STREXB, T_STREXH, T_CLREX,
+    T_LDREX, T_LDREXB, T_LDREXH, T_STREX, T_STREXB, T_STREXH, T_CLREX, T_LDREXD, T_STREXD,
+    T_VLD1, T_VST1,                           // NEON vld1/vst1 multiple registers: imm = first D register, rs = count, rn, rm (13 = write back by size, 15 = none)
+    T_VLDL, T_VSTL, T_VLDA,                   // NEON vldN/vstN to one lane, vldN to all lanes: imm = first D, rs = N, sh = log2 element size, shamt = lane, s = register stride, list = D registers (all lanes)
+    T_MRS, T_MSR,                             // apsr read/write; msr imm = mask (bit1 nzcvq, bit0 ge)
+    T_MRC, T_MCR,                             // coprocessor 15 register transfers; imm = opc1<<12 | crn<<8 | opc2<<4 | crm
+    T_VMRS, T_VMSR,                           // VFP system registers: imm = FPSID 0, FPSCR 1, MVFR1 6, MVFR0 7, FPEXC 8; vmrs with rd = 15 copies the flags
     T_NOP,
     T_UNSUPPORTED,                            // valid encoding outside the supported subset
     T_OP_COUNT
@@ -58,9 +66,13 @@ typedef enum {
 typedef struct {
     uint32_t r[16];           // r[15] is the address of the next instruction to execute
     uint8_t n, z, c, v;       // condition flags, 0 or 1
+    uint8_t q, ge;            // sticky saturation flag; GE[3:0] from parallel add/subtract
     uint8_t itstate;
+    uint64_t d[32];           // NEON/VFP D registers (only vld1/vst1 move them so far)
     uint8_t excl_valid;       // exclusive monitor: set by ldrex, cleared by strex and clrex
     uint32_t excl_addr;
+    uint32_t fpscr, fpexc;    // VFP control and exception registers (only moved by vmrs/vmsr so far)
+    uint32_t tpidrurw, tpidruro; // CP15 c13 thread ID registers (user read/write and user read-only): the TEB pointer
     uint8_t *mem;             // guest address a is mem[a]
     size_t mem_size;
     uint32_t fault_addr;
