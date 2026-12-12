@@ -175,7 +175,8 @@ def main():
             if not match:
                 raise FfuError("partition %s not found" % a.partition)
             _, off, size = match[0]
-            out = a.out or os.path.join(a.dlls, "..", a.partition.lower() + ".img")
+            out = a.out or os.path.join(os.path.dirname(os.path.abspath(a.dlls)), a.partition.lower() + ".img")
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
             ffu.write_range(off, size, out)
             print("wrote %s (%d bytes)" % (out, size))
             if a.dlls:
