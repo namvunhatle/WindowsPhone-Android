@@ -17,7 +17,9 @@
 # LOGDIR (~/auto-loop-logs), MAX_STALL (rounds with an unchanged stop signature and no merged commit, 3), AUTO_MERGE
 # (0), WORKER (1 = tell the session it may use ocgo-worker when installed), CLAUDE_FLAGS (default
 # --dangerously-skip-permissions: the session runs commands without asking, so run this only on a machine and account
-# you accept that for), FAIL_SLEEP (seconds to wait after a failed session, e.g. a usage limit, 900).
+# you accept that for), FAIL_SLEEP (seconds to wait after a failed session, e.g. a usage limit, 900), CLAUDE_CMD (the
+# headless agent command, default `claude`; any CLI that takes `-p <prompt>` works, e.g. a Claude Code build pointed at
+# another model; with ANTHROPIC_API_KEY set the default uses the API instead of a subscription).
 #
 # Not tested end to end in CI: it needs the real firmware, a logged-in `claude` and `gh`.
 set -uo pipefail
@@ -32,9 +34,10 @@ AUTO_MERGE=${AUTO_MERGE:-0}
 WORKER=${WORKER:-1}
 FAIL_SLEEP=${FAIL_SLEEP:-900}
 CLAUDE_FLAGS=${CLAUDE_FLAGS:---dangerously-skip-permissions}
+CLAUDE_CMD=${CLAUDE_CMD:-claude}
 ALLOWED='^(spikes/|docs/)'
 
-for tool in claude gh git make cc; do
+for tool in $CLAUDE_CMD gh git make cc; do
   command -v "$tool" >/dev/null 2>&1 || { echo "auto-loop: $tool not found" >&2; exit 1; }
 done
 [ -f "$DLLS/ntdll.dll" ] && [ -f "$DLLS/smss.exe" ] || { echo "auto-loop: $DLLS has no ntdll.dll and smss.exe" >&2; exit 1; }
@@ -117,7 +120,12 @@ for round in $(seq 1 "$ROUNDS"); do
   log="$LOGDIR/round-$(date +%Y%m%d-%H%M%S)-$round.log"
   status "round $round/$ROUNDS, stop: $sig, log $log"
   # shellcheck disable=SC2086
-  if ! claude -p "$(make_prompt)" $CLAUDE_FLAGS >"$log" 2>&1; then
+  if ! $CLAUDE_CMD -p "$(make_prompt)" $CLAUDE_FLAGS >"$log" 2>&1; then
+    # A login, permission or key problem will not fix itself: stop at once instead of sleeping and retrying.
+    if grep -qiE 'disabled|api key|not logged in|log in|login|unauthori[sz]ed|invalid.*key|credit balance' "$log"; then
+      status "stopping: $CLAUDE_CMD cannot run: $(head -c 200 "$log" | tr '\n' ' ')"
+      break
+    fi
     status "claude exited with an error (usage limit?), waiting ${FAIL_SLEEP}s; see $log"
     stall=$((stall + 1))
     [ "$stall" -ge "$MAX_STALL" ] && { status "stopping: $stall failed or idle rounds in a row"; break; }
