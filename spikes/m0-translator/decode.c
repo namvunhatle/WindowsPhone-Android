@@ -569,6 +569,19 @@ static void decode32(uint16_t hw1, uint16_t hw2, thumb_insn *d)
         else decode_modified_imm(hw1, hw2, d);
         break;
     default: // 11111
+        if (BITS(hw1, 15, 8) == 0xf9 && !BITS(hw1, 4, 4)) { // advanced SIMD element/structure load/store
+            unsigned type = BITS(hw2, 11, 8);
+            unsigned n = type == 7 ? 1 : type == 10 ? 2 : type == 6 ? 3 : type == 2 ? 4 : 0;
+
+            if (BITS(hw1, 7, 7) || !n || BITS(hw1, 3, 0) == 15) { unsupported(d); break; }
+            d->op = BITS(hw1, 5, 5) ? T_VLD1 : T_VST1; // vld1/vst1, multiple single-element structures
+            d->imm = (BITS(hw1, 6, 6) << 4) | BITS(hw2, 15, 12);
+            d->rn = (uint8_t)BITS(hw1, 3, 0);
+            d->rm = (uint8_t)BITS(hw2, 3, 0);
+            d->rs = (uint8_t)n;
+            if (d->imm + n > 32) unsupported(d);
+            break;
+        }
         switch (BITS(hw1, 10, 8)) {
         case 0: case 1: decode_load_store_single(hw1, hw2, d); break;
         case 2: decode_dp_register(hw1, hw2, d); break;

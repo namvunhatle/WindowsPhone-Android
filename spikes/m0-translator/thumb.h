@@ -24,6 +24,7 @@ enum thumb_op {
     T_LDR, T_LDRB, T_LDRH, T_LDRSB, T_LDRSH, T_STR, T_STRB, T_STRH, T_LDRD, T_STRD,
     T_LDM, T_STM,
     T_LDREX, T_LDREXB, T_LDREXH, T_STREX, T_STREXB, T_STREXH, T_CLREX, T_LDREXD, T_STREXD,
+    T_VLD1, T_VST1,                           // NEON vld1/vst1 multiple registers: imm = first D register, rs = count, rn, rm (13 = write back by size, 15 = none)
     T_MRS, T_MSR,                             // apsr read/write; msr imm = mask (bit1 nzcvq, bit0 ge)
     T_MRC, T_MCR,                             // coprocessor 15 register transfers; imm = opc1<<12 | crn<<8 | opc2<<4 | crm
     T_NOP,
@@ -65,6 +66,7 @@ typedef struct {
     uint8_t n, z, c, v;       // condition flags, 0 or 1
     uint8_t q, ge;            // sticky saturation flag; GE[3:0] from parallel add/subtract
     uint8_t itstate;
+    uint64_t d[32];           // NEON/VFP D registers (only vld1/vst1 move them so far)
     uint8_t excl_valid;       // exclusive monitor: set by ldrex, cleared by strex and clrex
     uint32_t excl_addr;
     uint32_t tpidrurw, tpidruro; // CP15 c13 thread ID registers (user read/write and user read-only): the TEB pointer

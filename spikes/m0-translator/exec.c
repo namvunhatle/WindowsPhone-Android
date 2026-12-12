@@ -525,6 +525,19 @@ static thumb_step execute(ctx *x)
     case T_LDM: case T_STM: return exec_multiple(x);
     case T_CLREX: x->c->excl_valid = 0; return STEP_OK;
     case T_NOP: return STEP_OK;
+    case T_VLD1: case T_VST1: {
+        thumb_cpu *c = x->c;
+        uint32_t a = c->r[d->rn], bytes = 8u * d->rs;
+
+        if ((uint64_t)a + bytes > c->mem_size) { c->fault_addr = a; return STEP_MEM_FAULT; }
+        for (unsigned i = 0; i < d->rs; i++) {
+            if (d->op == T_VLD1) memcpy(&c->d[d->imm + i], c->mem + a + 8 * i, 8);
+            else memcpy(c->mem + a + 8 * i, &c->d[d->imm + i], 8);
+        }
+        if (d->rm == 13) c->r[d->rn] = a + bytes;
+        else if (d->rm != 15) c->r[d->rn] = a + c->r[d->rm];
+        return STEP_OK;
+    }
     case T_MRS: {
         thumb_cpu *c = x->c;
         c->r[d->rd] = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28) |
