@@ -15,6 +15,7 @@ __declspec(dllimport) NTSTATUS NtQuerySystemInformation(unsigned cls, void *buf,
 __declspec(dllimport) NTSTATUS NtOpenKey(HANDLE *h, unsigned access, void *oa);
 __declspec(dllimport) NTSTATUS NtQueryValueKey(HANDLE key, void *name, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtSetInformationObject(HANDLE h, unsigned cls, void *buf, unsigned length);
+__declspec(dllimport) NTSTATUS NtInitializeNlsFiles(void **base, unsigned *lcid, void *casing_size);
 __declspec(dllimport) NTSTATUS NtAdjustPrivilegesToken(HANDLE token, unsigned char disable_all, void *new_state, unsigned length,
                                                        void *previous, unsigned *return_length);
 
@@ -87,6 +88,15 @@ void app_main(void)
     // NtSetInformationObject: session information (class 5) on a real handle; a bad handle is rejected
     ok = ok && NtSetInformationObject(ev, 5, 0, 0) == 0;
     ok = ok && NtSetInformationObject((HANDLE)0x7777, 5, 0, 0) == (NTSTATUS)0xC0000008;
+
+    // NtInitializeNlsFiles maps locale.nls (a fixture next to the DLLs) and reports en-US
+    {
+        void *nls = 0;
+        unsigned lcid = 0, csize[2] = { 7, 7 };
+
+        ok = ok && NtInitializeNlsFiles(&nls, &lcid, csize) == 0 && nls != 0 && lcid == 0x409 && csize[0] != 0 && csize[1] == 0;
+        ok = ok && *(unsigned char *)nls == 'L';
+    }
 
     NtTerminateProcess((HANDLE)-1, ok ? 42 : 1);
 }

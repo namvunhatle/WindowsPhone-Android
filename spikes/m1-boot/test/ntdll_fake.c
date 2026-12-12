@@ -38,6 +38,7 @@ STUB(NtQuerySystemInformation, 32)
 STUB(NtOpenKey, 33)
 STUB(NtQueryValueKey, 34)
 STUB(NtSetInformationObject, 35)
+STUB(NtInitializeNlsFiles, 36)
 
 // LdrInitializeThunk(context): the real one finishes with NtContinue(context).
 STUB(LdrInitializeThunk, 2)

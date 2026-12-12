@@ -60,6 +60,7 @@ build/test/unimpl.exe: build/test/app_unimpl.obj build/test/ntdll.dll
 
 test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime-test build/test/app.exe build/test/unimpl.exe build/test/threads.exe build/test/alpc.exe build/test/waits.exe build/test/token.exe
 	mkdir -p build/test/config
+	printf 'LOCALE-FIXTURE' > build/test/locale.nls
 	HIVE_OUT=build/test/config/SOFTWARE build/hive-test
 	build/hostfs-test
 	build/ioq-test

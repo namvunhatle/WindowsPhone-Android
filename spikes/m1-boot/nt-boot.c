@@ -2418,6 +2418,33 @@ static uint32_t sys_query_virtual_memory(kernel *k)
     return STATUS_INVALID_INFO_CLASS;
 }
 
+// NtInitializeNlsFiles(void **base, LCID *default locale, LARGE_INTEGER *casing table size): the kernel maps locale.nls
+// (the locale and calendar data) into the process; kernelbase's initialisation fails without it. The file comes from the
+// folder with the extracted DLLs, and the default locale is en-US.
+static uint32_t sys_initialize_nls_files(kernel *k)
+{
+    uint32_t pbase = arg(0), plcid = arg(1), psize = arg(2), at;
+    char path[512];
+    size_t len;
+    uint8_t *b;
+
+    (void)k;
+    if (!in_guest(pbase, 4)) return STATUS_ACCESS_VIOLATION;
+    snprintf(path, sizeof path, "%s/locale.nls", K.dir);
+    if (!(b = slurp(path, &len))) {
+        fprintf(stderr, "nt-boot: locale.nls not found next to ntdll.dll\n");
+        return 0xC0000034u; // STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    at = guest_alloc((uint32_t)len);
+    if (!at) { free(b); return 0xC0000017u; }
+    memcpy(K.cpu.mem + at, b, len);
+    free(b);
+    wr32(pbase, at);
+    if (plcid && in_guest(plcid, 4)) wr32(plcid, 0x409);
+    if (psize && in_guest(psize, 8)) wr64(psize, len);
+    return STATUS_SUCCESS;
+}
+
 static uint32_t sys_hard_error(kernel *k)
 {
     uint32_t status = arg(0), count = arg(1), mask = arg(2), params = arg(3);
@@ -3665,6 +3692,7 @@ static const svc_impl impls[] = {
     { "NtSetEvent", sys_set_event },
     { "NtQueryEvent", sys_query_event },
     { "NtSetInformationObject", sys_set_information_object },
+    { "NtInitializeNlsFiles", sys_initialize_nls_files },
     { "NtResetEvent", sys_reset_event },
     { "NtClearEvent", sys_reset_event },
     { "NtOpenFile", sys_open_file },
