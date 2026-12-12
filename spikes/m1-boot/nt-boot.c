@@ -422,6 +422,8 @@ typedef struct {
     char host[512];     // file: host path
     uint64_t size;      // section: size in bytes
     int image;          // section: created from an executable image (SEC_IMAGE)
+    uint8_t *shm;       // section: shared bytes of an anonymous section (backing for every view)
+    uint32_t shm_len;
     ovval *ov;          // key: values added or replaced in memory, on top of the hive
     int nov;
     int auto_reset;     // event: synchronization event (releases one waiter and resets)
@@ -582,7 +584,11 @@ static uint32_t sys_create_event(kernel *k)
     object *o = h ? ob_from_handle(h) : NULL;
 
     (void)k;
-    if (o && st == STATUS_SUCCESS) { o->auto_reset = arg(3) == 1; o->signaled = arg(4) != 0; } // EventType 1 = synchronization, then InitialState
+    if (o && st == STATUS_SUCCESS) {
+        if (K.trace) fprintf(stderr, "  create event pid %#x tid %#x handle %#x object %d auto %u init %u\n",
+                             rd32(K.cpu.tpidrurw + 0x20), rd32(K.cpu.tpidrurw + 0x24), h, (int)(o - objs), arg(3) == 1, arg(4) != 0);
+        o->auto_reset = arg(3) == 1; o->signaled = arg(4) != 0;                          // EventType 1 = synchronization, then InitialState
+    }
     return st;
 }
 // NtCreateDirectoryObject(handle *, access, OBJECT_ATTRIBUTES *): an existing name is a collision, as in the kernel.
@@ -650,6 +656,7 @@ static uint32_t event_state(unsigned set)
 
     if (!o) return STATUS_INVALID_HANDLE;
     if (o->type != OB_EVENT) return 0xC0000024u;
+    if (K.trace) fprintf(stderr, "  event state handle %#x object %d set %u\n", arg(0), (int)(o - objs), set);
     if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), (uint32_t)o->signaled);
     o->signaled = (int)set;
     if (set) wake_check();
@@ -1389,8 +1396,11 @@ static uint32_t sys_read_file(kernel *k)
 }
 
 // ---- sections -----------------------------------------------------------------------------------
-// A section is anonymous memory or a data view of a file. Mapping one allocates guest memory and copies the contents in,
-// so two views of the same section do not alias. Image sections (SEC_IMAGE) are not mapped yet.
+// A section is anonymous memory or a data view of a file. Image sections (SEC_IMAGE) are not mapped yet.
+// Guest memory is per process, so an anonymous section keeps one host backing and each mapping is a view
+// of it: at every context switch the outgoing process's writes are rolled into the backing and the
+// incoming process's views are refreshed from it. That is what lets the session smss hand parameters to
+// the child smss through a shared section, as Windows does.
 
 static uint32_t proc_alloc(process *p, uint32_t size)
 {
@@ -1403,6 +1413,72 @@ static uint32_t proc_alloc(process *p, uint32_t size)
 }
 
 static uint32_t guest_alloc(uint32_t size) { return proc_alloc(curp(), size); }
+
+// One view of an anonymous section: process, guest base, and how much of the section it covers.
+typedef struct { int sec, proc; uint32_t base, size; } sview;
+#define MAX_SVIEWS 32
+static sview sviews[MAX_SVIEWS];
+static int nsviews;
+
+static void shm_view_add(int sec, int proc, uint32_t base, uint32_t size)
+{
+    for (int i = 0; i < nsviews; i++)
+        if (sviews[i].sec == sec && sviews[i].proc == proc && sviews[i].base == base) { sviews[i].size = size; return; }
+    if (nsviews < MAX_SVIEWS) sviews[nsviews++] = (sview){ sec, proc, base, size };
+}
+
+static void shm_forget(int proc)
+{
+    for (int i = 0; i < nsviews; )
+        if (sviews[i].proc == proc) sviews[i] = sviews[--nsviews]; else i++;
+}
+
+static uint32_t view_bytes(const sview *v)
+{
+    return v->size < objs[v->sec].shm_len ? v->size : objs[v->sec].shm_len;
+}
+
+static void shm_sync_out(int proc)   // process memory -> section backing
+{
+    for (int i = 0; i < nsviews; i++) {
+        object *o = &objs[sviews[i].sec];
+
+        if (sviews[i].proc != proc || !o->shm || !procs[proc].mem || !in_guest(sviews[i].base, view_bytes(&sviews[i]))) continue;
+        memcpy(o->shm, procs[proc].mem + sviews[i].base, view_bytes(&sviews[i]));
+    }
+}
+
+static void shm_sync_in(int proc)    // section backing -> process memory
+{
+    for (int i = 0; i < nsviews; i++) {
+        object *o = &objs[sviews[i].sec];
+
+        if (sviews[i].proc != proc || !o->shm || !procs[proc].mem || !in_guest(sviews[i].base, view_bytes(&sviews[i]))) continue;
+        memcpy(procs[proc].mem + sviews[i].base, o->shm, view_bytes(&sviews[i]));
+    }
+}
+
+// Map an anonymous section by value: give this process a view of the shared backing. The bytes of every other
+// live view are folded into the backing first, so a parameter block written by the creator arrives intact.
+static uint32_t map_shared_section(object *o, uint32_t pbase, uint32_t pview, uint32_t size)
+{
+    uint32_t base, sec = (uint32_t)(o - objs);
+
+    if (!o->shm) {
+        o->shm_len = (uint32_t)o->size;
+        if (o->shm_len < size) o->shm_len = size;
+        if (!(o->shm = calloc(1, o->shm_len))) return 0xC0000017u;
+    }
+    for (int p = 0; p < nprocs; p++) shm_sync_out(p);
+    if (!(base = guest_alloc(size))) return 0xC0000017u;   // STATUS_NO_MEMORY
+    memcpy(K.cpu.mem + base, o->shm, size < o->shm_len ? size : o->shm_len);
+    shm_view_add((int)sec, curproc, base, size);
+    wr32(pbase, base);
+    wr32(pview, (size + 0xfff) & ~0xfffu);
+    if (K.trace) fprintf(stderr, "nt-boot: map section object %d pid %#x base %#x size %u shared backing %u\n",
+                         (int)sec, curp()->pid, base, size, o->shm_len);
+    return STATUS_SUCCESS;
+}
 
 // NtCreateSection(handle *, access, OBJECT_ATTRIBUTES *, maximum size *, protection, attributes, file handle)
 static uint32_t sys_create_section(kernel *k)
@@ -1422,6 +1498,8 @@ static uint32_t sys_create_section(kernel *k)
         snprintf(o->host, sizeof o->host, "%s", f->host);
     }
     if (o->image) fprintf(stderr, "nt-boot: NtCreateSection image of \"%s\" (file handle %#x)\n", f ? f->target : "(no file)", fh);
+    else if (K.trace) fprintf(stderr, "nt-boot: create section object %d size %llu pid %#x file \"%s\"\n",
+                              (int)(o - objs), (unsigned long long)o->size, curp()->pid, o->host);
     return STATUS_SUCCESS;
 }
 
@@ -1575,11 +1653,19 @@ static uint32_t sys_map_view_of_section(kernel *k)
     if (o->image) return map_image_view(o, pbase, pview);
     size = rd32(pview) ? rd32(pview) : (uint32_t)(o->size > off ? o->size - off : 0);
     if (!size) return 0xC000000Du;                          // STATUS_INVALID_PARAMETER
+    if (!o->host[0] && off == 0) return map_shared_section(o, pbase, pview, size);
     if (!(base = guest_alloc(size))) return 0xC0000017u;   // STATUS_NO_MEMORY
     if (o->host[0]) {
         int fd = open(o->host, O_RDONLY);
 
         if (fd >= 0) { ssize_t n = pread(fd, K.cpu.mem + base, size, (off_t)off); (void)n; close(fd); }
+    }
+    if (K.trace) {
+        char bytes[3 * 25] = "", *q = bytes;
+
+        for (uint32_t i = 0; i < 24 && i < size; i++) q += snprintf(q, 4, "%02x", K.cpu.mem[base + i]);
+        fprintf(stderr, "nt-boot: map section object %d pid %#x base %#x size %u off %llu data %s\n",
+                (int)(o - objs), curp()->pid, base, size, (unsigned long long)off, bytes);
     }
     wr32(pbase, base);
     wr32(pview, (size + 0xfff) & ~0xfffu);
@@ -1785,6 +1871,7 @@ static uint32_t sys_create_user_process(kernel *k)
     }
     p = &procs[pi];
     memset(p, 0, sizeof *p);
+    shm_forget(pi);                     // views of a previous occupant of this slot no longer exist
     p->mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p->mem == MAP_FAILED) { p->mem = NULL; return 0xC0000017u; }
     p->heap_next = HEAP_START;
@@ -2365,7 +2452,7 @@ static uint32_t sys_wait_for_multiple_objects(kernel *k)
         object *o = ob_from_handle(rd32(hp + 4 * i));
 
         if (!o) return STATUS_INVALID_HANDLE;
-        if (K.trace) fprintf(stderr, "  wait[%u] handle %#x type %s\n", i, rd32(hp + 4 * i), ob_type_name(o->type));
+        if (K.trace) fprintf(stderr, "  wait[%u] handle %#x type %s object %d\n", i, rd32(hp + 4 * i), ob_type_name(o->type), (int)(o - objs));
         ix[i] = (int)(o - objs);
     }
     return do_wait(ix, (int)n, arg(2) == 0, arg(4));
@@ -3243,10 +3330,13 @@ static int schedule(void)
         for (int j = 1; j <= MAX_THREADS && next < 0; j++)
             if (thr[(cur + j) % MAX_THREADS].state == TS_READY) next = (cur + j) % MAX_THREADS;
         if (next >= 0) {
+            int old = curproc, newp = thr[next].proc;
+
             cur = next;
             K.cpu = thr[cur].cpu;
             K.cpu.icount = icount;
-            curproc = thr[cur].proc;       // address space, heap cursor and derived pointers follow the thread
+            if (newp != old) { shm_sync_out(old); shm_sync_in(newp); }   // anonymous sections are shared between processes
+            curproc = newp;                // address space, heap cursor and derived pointers follow the thread
             thr[cur].state = TS_RUNNING;
             return 0;
         }
@@ -3398,8 +3488,8 @@ static int do_syscall(void)
         }
         if (result != 0xfffffffeu && result != SVC_BLOCKED) K.cpu.r[0] = result;
         if (K.trace)
-            fprintf(stderr, "svc %-34s (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, a[0], a[1], a[2], a[3], a[4], a[5],
-                    result == 0xfffffffeu ? K.cpu.r[0] : result);
+            fprintf(stderr, "svc %-34s tid %#x (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, rd32(K.cpu.tpidrurw + 0x24),
+                    a[0], a[1], a[2], a[3], a[4], a[5], result == 0xfffffffeu ? K.cpu.r[0] : result);
         return 0;
     }
     if (K.keep_going) {

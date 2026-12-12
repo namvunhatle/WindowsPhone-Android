@@ -46,6 +46,7 @@ that can read FFU (e.g. WPInternals via a Windows VM); no native Mac tool is con
 
        scripts/extract-w10m-dlls.sh <mounted-windows-root> [outdir]
 
-   It copies `ntdll.dll` and the other M0.3 DLLs (ARM32, `Windows\System32`)
-   into `firmware/dlls/` and prints SHA-256 hashes.
+   It copies `ntdll.dll`, the subsystem DLLs `basesrv.dll`, `winsrv.dll` and
+   `conkbd.dll`, and the other M0.3 DLLs (ARM32, `Windows\System32`) into
+   `firmware/dlls/` and prints SHA-256 hashes.
 4. Record only the hashes and build number in docs, not the files.

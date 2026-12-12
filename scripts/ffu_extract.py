@@ -20,6 +20,7 @@ import subprocess
 import sys
 
 DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", "cmd.exe",
+        "basesrv.dll", "winsrv.dll", "conkbd.dll",  # the subsystem DLLs smss loads to start a session
         "c_1252.nls", "c_437.nls", "l_intl.nls",  # the NLS tables ntdll expects the kernel to map (code pages and casing)
         "config/SYSTEM"]                           # the SYSTEM registry hive, read by smss (goes to <dir>/config/)
 
