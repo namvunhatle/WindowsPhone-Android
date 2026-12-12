@@ -11,9 +11,19 @@ Where the project is, how the current work loop runs, and what to do next. Writt
 
 ## Where the last run stopped
 
-ntdll init now runs ~20.9k instructions. Fixed since the first run: `mrs`/`msr` (APSR), NEON `vld1`/`vst1` multiple registers, NEON `vldN`/`vstN` single-lane and all-lanes (ntdll's `memcpy` uses them), `NtQuerySystemInformation` class `0x37`. The last run stopped at `NtOpenDirectoryObject` (OBJECT_ATTRIBUTES at `0x6a2df6d0`, probably `\KnownDlls`), which was unimplemented and led to `NtRaiseHardError 0xc0000145` and exit `0xc0000002`. It now returns `STATUS_OBJECT_NAME_NOT_FOUND` (src9, last commit on #16); that run has not been seen yet. `NtOpenKey` already returns not-found for the IFEO and session manager keys and the loader continues.
+**ntdll's loader init now finishes and control reaches `smss.exe`'s entry point** (`0x40fda9`, after 77598 instructions), even without `-k`: nothing unimplemented is called before the entry. `nt-boot` prints a line when it gets there. Fixes since the last handoff:
 
-Next: run `build/nt-boot -k <dlls> smss.exe 2>&1 | tail -60` on the Mac and fix whatever the report shows. Goal of this stage: ntdll loader init finishes and control reaches `smss.exe`'s entry point.
+- **NLS tables**: the kernel maps `c_1252.nls`, `c_437.nls` and `l_intl.nls` and points `PEB+0x58/0x5c/0x60` at them. Without them every ANSI to UTF-16 conversion produced zeros (a `\KnownDlls\<name>.DLL` lookup got a name of 9 NUL characters). `nt-boot` now loads them from the same folder as `ntdll.dll`; `scripts/ffu_extract.py --dlls` extracts them too (keep them out of git like the DLLs).
+- `NtOpenDirectoryObject` (`\KnownDlls`, `\KnownDlls32`, `\BaseNamedObjects`) returns a placeholder handle; `NtOpenSymbolicLinkObject` / `NtQuerySymbolicLinkObject` answer `KnownDllPath` with `C:\Windows\System32`.
+- Placeholder handles for events, mutants, semaphores, timers, IO completions, wait completion packets and worker factories (no behaviour behind them yet); `NtQuerySystemInformationEx` class `0x6b` (NUMA node and group relationships, one processor); job object, thread token and apphelp queries answer "no job / no token / not found".
+- Interpreter: `vmrs`/`vmsr` for FPSCR, FPEXC, FPSID, MVFR0/1 (no VFP arithmetic yet).
+- Debug aids in `nt-boot`: `-w addr` (report every change of a word, with the pc) and `-i from,to` (instruction trace with encodings; with `-w` it also dumps memory). They found the NLS problem.
+
+Still open at the entry: `NtOpenFile` for `\??\C:\` (current directory) answers not found and the loader tolerates it; `NtOpenSection` under `\KnownDlls` also answers not found.
+
+After the entry, `smss` runs ~36k more instructions and stops: first `NtTraceControl` (class `0x1b`, from `RtlCreateHeap`) and `NtShutdownWorkerFactory`, then `NtQuerySystemInformation` class `0x9d` (buffer 0 bytes: a size probe), after which `smss` raises a hard error "Session Manager Initialization" (status `0xc0000003`).
+
+Next: run `build/nt-boot -k <dlls> smss.exe 2>&1 | tail -60` and work through what `smss` asks for: `NtTraceControl`, `NtQuerySystemInformation 0x9d`, then the object manager, registry and ALPC calls listed below.
 
 ## Work loop (the real files are only on the maintainer's Mac)
 

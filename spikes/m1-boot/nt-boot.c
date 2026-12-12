@@ -7,6 +7,8 @@
 //
 //   nt-boot [-t] [-k] [-n max_insns] dir program.exe   dir holds ntdll.dll and the program
 //   -t traces every system call and its result; -k logs unimplemented ones and keeps going
+//   debugging: -w addr reports every change of the 32-bit word at addr (with the pc); -i from,to traces the
+//   instructions in that instruction-count range (pc, encoding, r0-r5), and with -w also dumps 48 bytes at addr
 //
 // Exit codes: the NtTerminateProcess status & 0xff; 124 instruction limit; 125 unimplemented system
 // call; 126 loader error, fault or unsupported instruction.
@@ -64,6 +66,8 @@ struct kernel {
     const char *svc_name[MAX_SVC];
     uint32_t heap_next;
     int trace, keep_going, exited, status;
+    uint64_t itrace_from, itrace_to;  // -i from,to: trace instructions in that count range
+    uint32_t watch;     // -w addr: report every change of the 32-bit word there
     uint32_t full_status;
     struct { uint32_t num, a[4], result, lr; } ring[48];
     unsigned ring_n;
@@ -133,6 +137,23 @@ static void build_kuser(void)
     wr32(KUSER + 0x270, 0);                                // NtMinorVersion
 }
 
+static uint8_t *slurp(const char *path, size_t *len);
+
+// The kernel maps the NLS tables into every process and points the PEB at them. They come from the same
+// folder as ntdll.dll (extracted from the firmware); without them ntdll converts every string to zeros.
+static void load_nls(uint32_t peb_off, uint32_t at, const char *file)
+{
+    char path[512];
+    size_t len;
+    uint8_t *b;
+
+    snprintf(path, sizeof path, "%s/%s", K.dir, file);
+    b = slurp(path, &len);
+    if (!b) { fprintf(stderr, "nt-boot: warning: %s not found next to ntdll.dll, strings will not convert\n", file); return; }
+    if (in_guest(at, len)) { memcpy(K.cpu.mem + at, b, len); wr32(PEB + peb_off, at); }
+    free(b);
+}
+
 static void build_process(const char *image_path, uint32_t exe_base, uint32_t ntdll_base)
 {
     uint32_t p = PARAMS, env;
@@ -161,6 +182,9 @@ static void build_process(const char *image_path, uint32_t exe_base, uint32_t nt
     wr16(PEB + 0xac, 10586);                               // OSBuildNumber
     wr32(PEB + 0xb0, 2);                                   // OSPlatformId: NT
     wr32(PEB + 0x64, 1);                                   // NumberOfProcessors
+    load_nls(0x58, 0x7ff80000u, "c_1252.nls");             // AnsiCodePageData
+    load_nls(0x5c, 0x7ff90000u, "c_437.nls");              // OemCodePageData
+    load_nls(0x60, 0x7ffa0000u, "l_intl.nls");             // UnicodeCaseTableData
 
     wr32(TEB + 0x04, STACK_BASE);                          // NtTib.StackBase
     wr32(TEB + 0x08, STACK_LIMIT);                         // NtTib.StackLimit
@@ -307,6 +331,139 @@ static void dump_ring(void)
                 e->a[3], e->result, symbolize(e->lr, buf, sizeof buf));
     }
 }
+
+// Read the ObjectName of an OBJECT_ATTRIBUTES (ARM32: Length, RootDirectory, ObjectName *, Attributes, ...) as ASCII.
+static void oa_name(uint32_t oa, char *out, size_t n)
+{
+    uint32_t us = in_guest(oa, 12) ? rd32(oa + 8) : 0;
+
+    out[0] = 0;
+    if (!us || !in_guest(us, 8)) return;
+    {
+        uint32_t len = K.cpu.mem[us] | K.cpu.mem[us + 1] << 8, buf = rd32(us + 4), j = 0;
+
+        for (; j * 2 + 1 < len && j + 1 < n && in_guest(buf + j * 2, 2); j++) out[j] = (char)K.cpu.mem[buf + j * 2];
+        out[j] = 0;
+    }
+}
+
+// NtOpenDirectoryObject(handle *, access, OBJECT_ATTRIBUTES *): only the directories ntdll's loader expects exist.
+static uint32_t sys_open_directory_object(kernel *k)
+{
+    char name[128];
+    uint32_t ph = arg(0);
+
+    (void)k;
+    oa_name(arg(2), name, sizeof name);
+    fprintf(stderr, "nt-boot: NtOpenDirectoryObject \"%s\"\n", name);
+    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
+    if (!strcasecmp(name, "\\KnownDlls") || !strcasecmp(name, "\\KnownDlls32") || !strcasecmp(name, "\\BaseNamedObjects")) {
+        wr32(ph, 0x40);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+// Symbolic links under \KnownDlls: the loader asks where the known DLLs live.
+static const char *link_target(uint32_t root, const char *name)
+{
+    if (root == 0x40 && (!strcasecmp(name, "KnownDllPath") || !strcasecmp(name, "KnownDllPath32"))) return "C:\\Windows\\System32";
+    return NULL;
+}
+
+// NtOpenSymbolicLinkObject(handle *, access, OBJECT_ATTRIBUTES *)
+static uint32_t sys_open_symbolic_link_object(kernel *k)
+{
+    char name[128];
+    uint32_t ph = arg(0), oa = arg(2);
+
+    (void)k;
+    oa_name(oa, name, sizeof name);
+    fprintf(stderr, "nt-boot: NtOpenSymbolicLinkObject root=%#x \"%s\"\n", rd32(oa + 4), name);
+    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
+    if (!link_target(rd32(oa + 4), name)) return STATUS_OBJECT_NAME_NOT_FOUND;
+    wr32(ph, 0x41);
+    return STATUS_SUCCESS;
+}
+
+// NtQuerySymbolicLinkObject(handle, UNICODE_STRING *target, ULONG *length)
+static uint32_t sys_query_symbolic_link_object(kernel *k)
+{
+    uint32_t h = arg(0), us = arg(1), plen = arg(2), cap, buf;
+    const char *t = h == 0x41 ? "C:\\Windows\\System32" : NULL;
+    size_t n;
+
+    (void)k;
+    if (!t) return STATUS_INVALID_HANDLE;
+    if (!in_guest(us, 8)) return STATUS_ACCESS_VIOLATION;
+    n = strlen(t) * 2;
+    cap = K.cpu.mem[us + 2] | K.cpu.mem[us + 3] << 8;
+    buf = rd32(us + 4);
+    if (plen && in_guest(plen, 4)) wr32(plen, (uint32_t)n + 2);
+    if (cap < n || !in_guest(buf, n)) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+    for (size_t i = 0; i < strlen(t); i++) wr16(buf + 2 * (uint32_t)i, (uint16_t)(unsigned char)t[i]);
+    wr16(us, (uint16_t)n);
+    return STATUS_SUCCESS;
+}
+
+// Placeholder objects (events, mutants, semaphores): a unique handle value and nothing behind it yet.
+static uint32_t next_handle = 0x100;
+
+static uint32_t sys_create_object(kernel *k)
+{
+    (void)k;
+    if (!in_guest(arg(0), 4)) return STATUS_ACCESS_VIOLATION;
+    wr32(arg(0), next_handle);
+    next_handle += 4;
+    return STATUS_SUCCESS;
+}
+
+// NtOpenFile / NtOpenSection: log the name for now and report not found, to see what the loader asks for.
+static uint32_t sys_open_logged(kernel *k)
+{
+    char name[256];
+
+    (void)k;
+    oa_name(arg(2), name, sizeof name);
+    fprintf(stderr, "nt-boot: open root=%#x \"%s\" access=%#x\n", rd32(arg(2) + 4), name, arg(1));
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+// NtQuerySystemInformationEx(class, input *, input length, buffer, length, return length *)
+static uint32_t sys_query_system_information_ex(kernel *k)
+{
+    uint32_t cls = arg(0), in = arg(1), buf = arg(3), len = arg(4), ret = arg(5);
+
+    (void)k;
+    if (cls == 0x6b && in_guest(in, 4) && rd32(in) == 4) { // SystemLogicalProcessorAndGroupInformation, RelationGroup: one group, one processor
+        if (ret && in_guest(ret, 4)) wr32(ret, 0x4c);
+        if (len < 0x4c || !in_guest(buf, 0x4c)) return 0xC0000004u;
+        memset(K.cpu.mem + buf, 0, 0x4c);
+        wr32(buf, 4);                // Relationship: RelationGroup
+        wr32(buf + 4, 0x4c);         // Size
+        K.cpu.mem[buf + 8] = 1;      // MaximumGroupCount
+        K.cpu.mem[buf + 9] = 1;      // ActiveGroupCount
+        K.cpu.mem[buf + 32] = 1;     // GroupInfo[0].MaximumProcessorCount
+        K.cpu.mem[buf + 33] = 1;     // ActiveProcessorCount
+        wr32(buf + 72, 1);           // ActiveProcessorMask
+        return STATUS_SUCCESS;
+    }
+    if (cls == 0x6b && in_guest(in, 4) && rd32(in) == 1) { // RelationNumaNode: node 0 owns processor 0 of group 0
+        if (ret && in_guest(ret, 4)) wr32(ret, 0x2c);
+        if (len < 0x2c || !in_guest(buf, 0x2c)) return 0xC0000004u;
+        memset(K.cpu.mem + buf, 0, 0x2c);
+        wr32(buf, 1);                // Relationship: RelationNumaNode
+        wr32(buf + 4, 0x2c);         // Size
+        wr32(buf + 32, 1);           // GroupMask.Mask
+        return STATUS_SUCCESS;
+    }
+    fprintf(stderr, "nt-boot: NtQuerySystemInformationEx class %#x input %#x not handled\n", cls, in_guest(in, 4) ? rd32(in) : 0xffffffffu);
+    return STATUS_INVALID_INFO_CLASS;
+}
+
+static uint32_t sys_status_not_found(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
+static uint32_t sys_status_no_token(kernel *k) { (void)k; return 0xC000007Cu; }
+static uint32_t sys_status_access_denied(kernel *k) { (void)k; return 0xC0000022u; }
 
 static uint32_t sys_close(kernel *k) { (void)k; return STATUS_SUCCESS; }
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
@@ -529,7 +686,31 @@ static const svc_impl impls[] = {
     { "NtQueryInformationProcess", sys_query_information_process },
     { "NtOpenKey", sys_not_found },
     { "NtOpenKeyEx", sys_not_found },
-    { "NtOpenDirectoryObject", sys_not_found }, // no \KnownDlls: the loader maps DLLs from files
+    { "NtOpenDirectoryObject", sys_open_directory_object },
+    { "NtCreateEvent", sys_create_object },
+    { "NtCreateMutant", sys_create_object },
+    { "NtCreateWaitCompletionPacket", sys_create_object },
+    { "NtCreateIoCompletion", sys_create_object },
+    { "NtCreateTimer", sys_create_object },
+    { "NtCreateTimer2", sys_create_object },
+    { "NtSetInformationWorkerFactory", sys_ok },
+    { "NtAssociateWaitCompletionPacket", sys_ok },
+    { "NtCancelWaitCompletionPacket", sys_ok },
+    { "NtCreateWorkerFactory", sys_create_object },
+    { "NtQuerySystemInformationEx", sys_query_system_information_ex },
+    { "NtApphelpCacheControl", sys_status_not_found },
+    { "NtQueryInformationJobObject", sys_status_access_denied },
+    { "NtOpenThreadToken", sys_status_no_token },
+    { "NtOpenThreadTokenEx", sys_status_no_token },
+    { "NtOpenProcessToken", sys_status_no_token },
+    { "NtOpenProcessTokenEx", sys_status_no_token },
+    { "NtCreateSemaphore", sys_create_object },
+    { "NtSetEvent", sys_ok },
+    { "NtResetEvent", sys_ok },
+    { "NtOpenFile", sys_open_logged },
+    { "NtOpenSection", sys_open_logged },
+    { "NtOpenSymbolicLinkObject", sys_open_symbolic_link_object },
+    { "NtQuerySymbolicLinkObject", sys_query_symbolic_link_object },
 };
 
 static void report(const char *what)
@@ -601,15 +782,18 @@ int main(int argc, char **argv)
     char path[512], image[300];
     module *ntdll, *prog;
     uint32_t init;
+    int entry_seen = 0;
 
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "-t")) K.trace = 1;
         else if (!strcmp(argv[ai], "-k")) K.keep_going = 1;
+        else if (!strcmp(argv[ai], "-w") && ai + 1 < argc) K.watch = (uint32_t)strtoul(argv[++ai], NULL, 0);
+        else if (!strcmp(argv[ai], "-i") && ai + 1 < argc) { K.itrace_from = strtoull(argv[++ai], NULL, 0); K.itrace_to = strtoull(strchr(argv[ai], ',') + 1, NULL, 0); }
         else if (!strcmp(argv[ai], "-n") && ai + 1 < argc) limit = strtoull(argv[++ai], NULL, 0);
-        else return die("usage: nt-boot [-t] [-k] [-n max_insns] dir program.exe", NULL);
+        else return die("usage: nt-boot [-t] [-k] [-w addr] [-n max_insns] dir program.exe", NULL);
         ai++;
     }
-    if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-n max_insns] dir program.exe", NULL);
+    if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-w addr] [-n max_insns] dir program.exe", NULL);
     K.dir = argv[ai];
 
     K.cpu.mem_size = GUEST_SIZE;
@@ -651,9 +835,35 @@ int main(int argc, char **argv)
     while (!K.exited) {
         thumb_step st;
 
+        if (!entry_seen && (K.cpu.r[15] & ~1u) == (prog->entry & ~1u)) {
+            entry_seen = 1;
+            fprintf(stderr, "nt-boot: reached the entry point of %s (%#x) after %llu instructions: ntdll loader init finished\n", prog->name, prog->entry,
+                    (unsigned long long)K.cpu.icount);
+        }
         if (K.cpu.icount >= limit) { report("instruction limit reached"); return 124; }
         if ((K.cpu.r[15] & ~0xffffu) == RETURN_TRAP) { report("LdrInitializeThunk returned"); return 126; }
-        st = thumb_run_one(&K.cpu);
+        {
+            uint32_t before = K.watch ? rd32(K.watch) : 0, pc0 = K.cpu.r[15];
+
+            if (K.itrace_from && K.cpu.icount == K.itrace_from && K.watch) {
+                fprintf(stderr, "dump %#x at insn %llu:", K.watch, (unsigned long long)K.cpu.icount);
+                for (int q = 0; q < 48; q++) fprintf(stderr, " %02x", K.cpu.mem[K.watch + (uint32_t)q]);
+                fputc('\n', stderr);
+            }
+            if (K.itrace_from && K.cpu.icount >= K.itrace_from && K.cpu.icount < K.itrace_to) {
+                char a[160];
+
+                fprintf(stderr, "i%llu %s %02x%02x %02x%02x r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x\n", (unsigned long long)K.cpu.icount, symbolize(pc0, a, sizeof a),
+                        K.cpu.mem[pc0 + 1], K.cpu.mem[pc0], K.cpu.mem[pc0 + 3], K.cpu.mem[pc0 + 2], K.cpu.r[0], K.cpu.r[1], K.cpu.r[2], K.cpu.r[3], K.cpu.r[4], K.cpu.r[5]);
+            }
+            st = thumb_run_one(&K.cpu);
+            if (K.watch && rd32(K.watch) != before) {
+                char a[160];
+
+                fprintf(stderr, "watch %#x: %#x -> %#x at pc=%s (insn %llu)\n", K.watch, before, rd32(K.watch), symbolize(pc0, a, sizeof a),
+                        (unsigned long long)K.cpu.icount);
+            }
+        }
         if (st == STEP_OK) continue;
         if (st == STEP_SVC) {
             if ((rc = do_syscall())) return rc;

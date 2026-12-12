@@ -588,6 +588,34 @@ static thumb_step execute(ctx *x)
         else return STEP_UNSUPPORTED; // TPIDRURO is read-only from user mode
         return STEP_OK;
     }
+    case T_VMRS: case T_VMSR: {
+        thumb_cpu *c = x->c;
+
+        if (d->op == T_VMRS) {
+            uint32_t v;
+
+            switch (d->imm) {
+            case 0: v = 0x410430f0; break;       // FPSID: ARM, VFPv4
+            case 1: v = c->fpscr; break;
+            case 6: v = 0x12111111; break;       // MVFR1
+            case 7: v = 0x10110222; break;       // MVFR0
+            case 8: v = c->fpexc; break;
+            default: return STEP_UNSUPPORTED;
+            }
+            if (d->rd == 15) { // vmrs APSR_nzcv, fpscr
+                if (d->imm != 1) return STEP_UNSUPPORTED;
+                c->n = (v >> 31) & 1; c->z = (v >> 30) & 1; c->c = (v >> 29) & 1; c->v = (v >> 28) & 1;
+            } else {
+                c->r[d->rd] = v;
+            }
+        } else {
+            if (d->rd == 15) return STEP_UNSUPPORTED;
+            if (d->imm == 1) c->fpscr = c->r[d->rd] & 0xf7ffff9f; // keep the writable bits
+            else if (d->imm == 8) c->fpexc = c->r[d->rd];
+            else return STEP_UNSUPPORTED;
+        }
+        return STEP_OK;
+    }
     case T_UNSUPPORTED: return STEP_UNSUPPORTED;
     default: return exec_mem(x);
     }

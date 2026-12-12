@@ -28,6 +28,7 @@ enum thumb_op {
     T_VLDL, T_VSTL, T_VLDA,                   // NEON vldN/vstN to one lane, vldN to all lanes: imm = first D, rs = N, sh = log2 element size, shamt = lane, s = register stride, list = D registers (all lanes)
     T_MRS, T_MSR,                             // apsr read/write; msr imm = mask (bit1 nzcvq, bit0 ge)
     T_MRC, T_MCR,                             // coprocessor 15 register transfers; imm = opc1<<12 | crn<<8 | opc2<<4 | crm
+    T_VMRS, T_VMSR,                           // VFP system registers: imm = FPSID 0, FPSCR 1, MVFR1 6, MVFR0 7, FPEXC 8; vmrs with rd = 15 copies the flags
     T_NOP,
     T_UNSUPPORTED,                            // valid encoding outside the supported subset
     T_OP_COUNT
@@ -70,6 +71,7 @@ typedef struct {
     uint64_t d[32];           // NEON/VFP D registers (only vld1/vst1 move them so far)
     uint8_t excl_valid;       // exclusive monitor: set by ldrex, cleared by strex and clrex
     uint32_t excl_addr;
+    uint32_t fpscr, fpexc;    // VFP control and exception registers (only moved by vmrs/vmsr so far)
     uint32_t tpidrurw, tpidruro; // CP15 c13 thread ID registers (user read/write and user read-only): the TEB pointer
     uint8_t *mem;             // guest address a is mem[a]
     size_t mem_size;

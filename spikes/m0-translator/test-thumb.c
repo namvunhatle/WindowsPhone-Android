@@ -104,6 +104,8 @@ static const decode_case decode_cases[] = {
     D("vld1.8 {d0-d3}, [r1]!", 0xf921, 0x020d, C_IMM, .op = T_VLD1, .len = 4, .imm = 0, .rn = 1, .rm = 13, .rs = 4),
     D("clrex", 0xf3bf, 0x8f2f, 0, .op = T_CLREX, .len = 4),
     D("mrc p15, 0, r0, c13, c0, 2", 0xee1d, 0x0f50, C_RD | C_IMM, .op = T_MRC, .len = 4, .rd = 0, .imm = 0x0d20),
+    D("vmrs r3, fpscr", 0xeef1, 0x3a10, C_RD | C_IMM, .op = T_VMRS, .len = 4, .rd = 3, .imm = 1),
+    D("vmsr fpscr, r2", 0xeee1, 0x2a10, C_RD | C_IMM, .op = T_VMSR, .len = 4, .rd = 2, .imm = 1),
     D("vadd.f32 s0, s1, s2", 0xee30, 0x0a81, 0, .op = T_UNSUPPORTED, .len = 4),
     D("mrs r0, apsr", 0xf3ef, 0x8000, C_RD, .op = T_MRS, .len = 4, .rd = 0),
     D("msr apsr_nzcvq, r1", 0xf381, 0x8800, C_RN | C_IMM, .op = T_MSR, .len = 4, .rn = 1, .imm = 2),

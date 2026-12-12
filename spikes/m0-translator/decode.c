@@ -555,6 +555,10 @@ static void decode32(uint16_t hw1, uint16_t hw2, thumb_insn *d)
             else decode_load_store_multiple(hw1, hw2, d);
         } else if (BITS(hw1, 10, 9) == 1) {
             decode_shifted_reg(hw1, hw2, d);
+        } else if ((hw1 & 0xffe0) == 0xeee0 && (hw2 & 0x0fff) == 0x0a10) {
+            d->op = BITS(hw1, 4, 4) ? T_VMRS : T_VMSR; // vmrs/vmsr Rt, <system register>
+            d->rd = (uint8_t)BITS(hw2, 15, 12);
+            d->imm = BITS(hw1, 3, 0);
         } else if (BITS(hw1, 15, 8) == 0xee && BITS(hw2, 4, 4) == 1 && BITS(hw2, 11, 8) == 15) {
             d->op = BITS(hw1, 4, 4) ? T_MRC : T_MCR; // mrc/mcr p15
             d->rd = (uint8_t)BITS(hw2, 15, 12);
