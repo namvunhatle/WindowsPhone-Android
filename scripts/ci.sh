@@ -47,6 +47,7 @@ if command -v clang >/dev/null 2>&1 && { command -v qemu-aarch64-static || comma
   make -s -C spikes/m0-probe test >/dev/null && echo "ok: spikes/m0-probe"
   make -s -C spikes/m0-pe test >/dev/null && echo "ok: spikes/m0-pe"
   make -s -C spikes/m0-nt test >/dev/null && echo "ok: spikes/m0-nt"
+  make -s -C spikes/m1-boot test >/dev/null && echo "ok: spikes/m1-boot"
 else
   echo "warn: clang or qemu-user missing, skipping spikes (install them to run the full check)"
 fi

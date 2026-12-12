@@ -372,6 +372,18 @@ static thumb_step execute(ctx *x)
     case T_LDM: case T_STM: return exec_multiple(x);
     case T_CLREX: x->c->excl_valid = 0; return STEP_OK;
     case T_NOP: return STEP_OK;
+    case T_MRC: case T_MCR: {
+        // Only the thread ID registers (c13, c0, opc2 2 = TPIDRURW, 3 = TPIDRURO) exist.
+        uint32_t reg = d->imm & 0xff0f; // opc1, crn, crm kept; opc2 handled below
+        unsigned opc2 = (d->imm >> 4) & 7;
+        thumb_cpu *c = x->c;
+
+        if (reg != 0x0d00 || (opc2 != 2 && opc2 != 3) || d->rd == 15) return STEP_UNSUPPORTED;
+        if (d->op == T_MRC) c->r[d->rd] = opc2 == 2 ? c->tpidrurw : c->tpidruro;
+        else if (opc2 == 2) c->tpidrurw = c->r[d->rd];
+        else return STEP_UNSUPPORTED; // TPIDRURO is read-only from user mode
+        return STEP_OK;
+    }
     case T_UNSUPPORTED: return STEP_UNSUPPORTED;
     default: return exec_mem(x);
     }

@@ -101,6 +101,7 @@ static const decode_case decode_cases[] = {
     D("nop.w", 0xf3af, 0x8000, 0, .op = T_NOP, .len = 4),
     D("dmb ish", 0xf3bf, 0x8f5b, 0, .op = T_NOP, .len = 4),
     D("clrex", 0xf3bf, 0x8f2f, 0, .op = T_CLREX, .len = 4),
+    D("mrc p15, 0, r0, c13, c0, 2", 0xee1d, 0x0f50, C_RD | C_IMM, .op = T_MRC, .len = 4, .rd = 0, .imm = 0x0d20),
     D("vadd.f32 s0, s1, s2", 0xee30, 0x0a81, 0, .op = T_UNSUPPORTED, .len = 4),
     D("mrs r0, apsr", 0xf3ef, 0x8000, 0, .op = T_UNSUPPORTED, .len = 4),
     D("ssat r0, #8, r1", 0xf301, 0x0007, 0, .op = T_UNSUPPORTED, .len = 4),
@@ -426,12 +427,36 @@ static void test_executor_random(void)
     checks++;
 }
 
+// mcr/mrc p15 on the thread ID registers: TPIDRURW round trips, TPIDRURO is read-only, others are unsupported.
+static void test_cp15(void)
+{
+    static uint8_t mem[MEM_SIZE];
+    thumb_cpu c;
+    // mcr p15,0,r1,c13,c0,2 ; mrc p15,0,r2,c13,c0,2 ; mrc p15,0,r3,c13,c0,3 ; mcr p15,0,r1,c13,c0,3 ; mrc p15,0,r4,c1,c0,0
+    static const uint16_t code[] = { 0xee0d, 0x1f50, 0xee1d, 0x2f50, 0xee1d, 0x3f70, 0xee0d, 0x1f70, 0xee11, 0x4f10 };
+
+    memset(&c, 0, sizeof c);
+    memcpy(mem + CODE_ADDR, code, sizeof code);
+    c.mem = mem;
+    c.mem_size = sizeof mem;
+    c.r[15] = CODE_ADDR;
+    c.r[1] = 0x7ffde000;
+    c.tpidruro = 0x1234;
+    CHECK(thumb_run_one(&c) == STEP_OK && c.tpidrurw == 0x7ffde000, "mcr tpidrurw");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[2] == 0x7ffde000, "mrc tpidrurw");
+    CHECK(thumb_run_one(&c) == STEP_OK && c.r[3] == 0x1234, "mrc tpidruro");
+    CHECK(thumb_run_one(&c) == STEP_UNSUPPORTED && c.r[15] == CODE_ADDR + 12, "mcr tpidruro is not allowed");
+    c.r[15] += 4;
+    CHECK(thumb_run_one(&c) == STEP_UNSUPPORTED, "other cp15 registers are unsupported");
+}
+
 int main(void)
 {
     test_decoder();
     test_decoder_sweep();
     test_executor();
     test_executor_random();
+    test_cp15();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

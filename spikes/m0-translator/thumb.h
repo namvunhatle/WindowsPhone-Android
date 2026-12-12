@@ -21,6 +21,7 @@ enum thumb_op {
     T_LDR, T_LDRB, T_LDRH, T_LDRSB, T_LDRSH, T_STR, T_STRB, T_STRH, T_LDRD, T_STRD,
     T_LDM, T_STM,
     T_LDREX, T_LDREXB, T_LDREXH, T_STREX, T_STREXB, T_STREXH, T_CLREX,
+    T_MRC, T_MCR,                             // coprocessor 15 register transfers; imm = opc1<<12 | crn<<8 | opc2<<4 | crm
     T_NOP,
     T_UNSUPPORTED,                            // valid encoding outside the supported subset
     T_OP_COUNT
@@ -61,6 +62,7 @@ typedef struct {
     uint8_t itstate;
     uint8_t excl_valid;       // exclusive monitor: set by ldrex, cleared by strex and clrex
     uint32_t excl_addr;
+    uint32_t tpidrurw, tpidruro; // CP15 c13 thread ID registers (user read/write and user read-only): the TEB pointer
     uint8_t *mem;             // guest address a is mem[a]
     size_t mem_size;
     uint32_t fault_addr;
