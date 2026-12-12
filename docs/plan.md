@@ -31,7 +31,7 @@ Target: Nothing Phone 3 (Cortex-X4/A720/A520, Armv9.2, Adreno 825, Android 15, k
 - [ ] **M0.1 Probe** (`spikes/m0-probe`): CPU features, running a static armv7 binary (expect `Exec format error`), `seccomp` modes, executable `mmap` inside the app sandbox, phantom-process limits. Results in `docs/m0-results.md`.
 - [ ] **M0.2 Translator** (`spikes/m0-translator`): Thumb-2 interpreter running a static armv7 "hello"; measure speed.
 - [ ] **M0.3 PE loader**: map a PE/ARMNT image and `ntdll.dll` from user-supplied firmware.
-- [ ] **M0.4 First syscall**: an ARM32 test `.exe` prints a string through `NtWriteFile` and exits through `NtTerminateProcess`, served by `ntkernel`.
+- [x] **M0.4 First syscall** (`spikes/m0-nt`, host-verified; Nothing Phone 3 run pending): an ARM32 test `.exe` prints a string through `NtWriteFile` and exits through `NtTerminateProcess`, served by `ntkernel`.
 
 **Gate:** M0.4 runs on the Nothing Phone 3 and the interpreter's slowdown is acceptable (target: JIT within 3–5× of native). Otherwise switch to the fallback or stop.
 
