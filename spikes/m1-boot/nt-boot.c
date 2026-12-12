@@ -2278,6 +2278,16 @@ static uint32_t sys_query_system_information(kernel *k)
             wr16(buf + 2, 0x0f);         // level
         }
         break;
+    case 3: // SystemTimeOfDayInformation: BootTime, CurrentTime, TimeZoneBias, TimeZoneId, BootTimeBias, SleepTimeBias (UTC)
+        need = 48;
+        if (len >= need && in_guest(buf, need)) {
+            memset(K.cpu.mem + buf, 0, need);
+            wr32(buf, rd32(KUSER + 0x14));                // BootTime: the time the system data was built
+            wr32(buf + 4, rd32(KUSER + 0x18));
+            wr32(buf + 8, rd32(KUSER + 0x14));            // CurrentTime
+            wr32(buf + 12, rd32(KUSER + 0x18));
+        }
+        break;
     case 9: // SystemFlagsInformation: no global debug flags
         need = 4;
         if (len >= need && in_guest(buf, need)) wr32(buf, 0);

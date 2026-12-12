@@ -11,6 +11,7 @@ __declspec(dllimport) NTSTATUS NtCreateEvent(HANDLE *h, unsigned access, void *o
 __declspec(dllimport) NTSTATUS NtQueryEvent(HANDLE h, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtCreateDirectoryObject(HANDLE *h, unsigned access, void *oa);
 __declspec(dllimport) NTSTATUS NtQueryVirtualMemory(HANDLE process, void *addr, unsigned cls, void *buf, unsigned length, unsigned *return_length);
+__declspec(dllimport) NTSTATUS NtQuerySystemInformation(unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtAdjustPrivilegesToken(HANDLE token, unsigned char disable_all, void *new_state, unsigned length,
                                                        void *previous, unsigned *return_length);
 
@@ -57,6 +58,13 @@ void app_main(void)
 
         ok = ok && NtQueryVirtualMemory((HANDLE)-1, page + 0x10, 3, ri, sizeof ri, &retlen) == 0 && retlen == 20;
         ok = ok && ri[0] == 0x400000 && ri[2] == 4 && ri[3] != 0 && ri[3] == ri[4];
+    }
+
+    // SystemTimeOfDayInformation (class 3, 48 bytes): the current time is set
+    {
+        unsigned tod[12];
+
+        ok = ok && NtQuerySystemInformation(3, tod, sizeof tod, &retlen) == 0 && retlen == 48 && (tod[2] || tod[3]);
     }
 
     NtTerminateProcess((HANDLE)-1, ok ? 42 : 1);
