@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
   struct pe_info li, ai;
   CHECK(pe_probe(lf, ln, &li) == PE_OK); CHECK(pe_probe(af, an, &ai) == PE_OK);
   CHECK(pe_probe(lf, 10, &li) != PE_OK);
+  CHECK(ai.subsystem == 3 && ai.machine == PE_MACHINE_ARMNT && ai.stack_reserve != 0);   /* linked /subsystem:console */
   uint8_t bad[64]; memcpy(bad, lf, 64); bad[0] = 'X'; CHECK(pe_probe(bad, 64, &li) == PE_E_BAD_HEADER);
 
   libn = li.size_of_image; libimg = calloc(1, libn);

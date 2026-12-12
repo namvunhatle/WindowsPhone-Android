@@ -17,6 +17,10 @@ struct pe_info {
   uint32_t size_of_image;
   uint32_t entry_rva;       /* 0 if none */
   uint32_t export_dir_rva, export_dir_size;
+  uint32_t subsystem;       /* optional header Subsystem (1 native, 2 GUI, 3 console) */
+  uint16_t subsys_major, subsys_minor, os_major, os_minor;
+  uint32_t stack_reserve, stack_commit, checksum;
+  uint16_t machine, characteristics, dll_characteristics;
 };
 
 /* Reads and validates headers only. */

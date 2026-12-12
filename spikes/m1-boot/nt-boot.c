@@ -1849,6 +1849,34 @@ static uint32_t attr_image_name(uint32_t al, char *out, size_t n)
     return 0;
 }
 
+// SECTION_IMAGE_INFORMATION (32-bit, 0x30 bytes), the "image information" output attribute of NtCreateUserProcess. The
+// caller (RtlCreateUserProcess) hands it on to the session manager, which refuses a new process whose SubSystemType is
+// not one it knows (0 gave STATUS_NO_SUCH_PACKAGE). Filled from the PE headers.
+static void fill_image_information(uint32_t at, const char *host)
+{
+    struct pe_info info;
+    size_t len;
+    uint8_t *file = slurp(host, &len);
+
+    memset(K.cpu.mem + at, 0, 0x30);
+    if (!file) return;
+    if (pe_probe(file, len, &info) == PE_OK) {
+        wr32(at + 0x00, info.entry_rva ? info.image_base + info.entry_rva : 0);       // TransferAddress
+        wr32(at + 0x08, info.stack_reserve);                                          // MaximumStackSize
+        wr32(at + 0x0c, info.stack_commit);                                           // CommittedStackSize
+        wr32(at + 0x10, info.subsystem);                                              // SubSystemType
+        wr32(at + 0x14, (uint32_t)info.subsys_major << 16 | info.subsys_minor);       // SubSystemVersion: minor, major
+        wr32(at + 0x18, (uint32_t)info.os_minor << 16 | info.os_major);               // OperatingSystemVersion: major, minor
+        wr16(at + 0x1c, info.characteristics);                                        // ImageCharacteristics
+        wr16(at + 0x1e, info.dll_characteristics);                                    // DllCharacteristics
+        wr16(at + 0x20, info.machine);                                                // Machine
+        K.cpu.mem[at + 0x22] = 1;                                                     // ImageContainsCode
+        wr32(at + 0x28, (uint32_t)len);                                               // ImageFileSize
+        wr32(at + 0x2c, info.checksum);                                               // CheckSum
+    }
+    free(file);
+}
+
 // NtCreateUserProcess(ProcessHandle *, ThreadHandle *, process access, thread access, process OA, thread OA,
 // process flags, thread flags, RTL_USER_PROCESS_PARAMETERS *, PS_CREATE_INFO *, PS_ATTRIBUTE_LIST *).
 static uint32_t sys_create_user_process(kernel *k)
@@ -1947,7 +1975,7 @@ static uint32_t sys_create_user_process(kernel *k)
                 wr32(val, p->pid); wr32(val + 4, thread_id_of(ti));
                 if (ret && in_guest(ret, 4)) wr32(ret, 8);
             } else if (attr == 6 && in_guest(val, 0x30)) {
-                memset(K.cpu.mem + val, 0, 0x30);
+                fill_image_information(val, host);
                 if (ret && in_guest(ret, 4)) wr32(ret, 0x30);
             }
         }

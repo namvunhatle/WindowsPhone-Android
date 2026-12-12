@@ -11,6 +11,7 @@ struct hdr {
   uint32_t nsec, sec_off, opt_off, base, size_img, size_hdr, entry;
   uint32_t dir_off; /* offset of data directories */
   uint32_t ndirs;
+  uint32_t pe_off;  /* offset of the "PE\0\0" signature */
 };
 
 static int parse(const uint8_t *f, size_t len, struct hdr *h) {
@@ -18,6 +19,7 @@ static int parse(const uint8_t *f, size_t len, struct hdr *h) {
   uint32_t pe = r32(f + 0x3C);
   if (pe > len || len - pe < 24 + 96 || memcmp(f + pe, "PE\0\0", 4)) return PE_E_BAD_HEADER;
   if (r16(f + pe + 4) != PE_MACHINE_ARMNT) return PE_E_MACHINE;
+  h->pe_off = pe;
   h->nsec = r16(f + pe + 6);
   uint32_t optsz = r16(f + pe + 20);
   h->opt_off = pe + 24;
@@ -43,6 +45,13 @@ int pe_probe(const uint8_t *f, size_t len, struct pe_info *o) {
   struct hdr h; int s = parse(f, len, &h);
   if (s) return s;
   o->image_base = h.base; o->size_of_image = h.size_img; o->entry_rva = h.entry;
+  o->subsystem = r16(f + h.opt_off + 68);
+  o->os_major = r16(f + h.opt_off + 40); o->os_minor = r16(f + h.opt_off + 42);
+  o->subsys_major = r16(f + h.opt_off + 48); o->subsys_minor = r16(f + h.opt_off + 50);
+  o->checksum = r32(f + h.opt_off + 64);
+  o->dll_characteristics = r16(f + h.opt_off + 70);
+  o->stack_reserve = r32(f + h.opt_off + 72); o->stack_commit = r32(f + h.opt_off + 76);
+  o->machine = r16(f + h.pe_off + 4); o->characteristics = r16(f + h.pe_off + 22);
   dir(f, &h, 0, &o->export_dir_rva, &o->export_dir_size);
   return PE_OK;
 }
