@@ -582,7 +582,11 @@ static uint32_t sys_create_event(kernel *k)
     object *o = h ? ob_from_handle(h) : NULL;
 
     (void)k;
-    if (o && st == STATUS_SUCCESS) { o->auto_reset = arg(3) == 1; o->signaled = arg(4) != 0; } // EventType 1 = synchronization, then InitialState
+    if (o && st == STATUS_SUCCESS) {
+        if (K.trace) fprintf(stderr, "  create event pid %#x tid %#x handle %#x object %d auto %u init %u\n",
+                             rd32(K.cpu.tpidrurw + 0x20), rd32(K.cpu.tpidrurw + 0x24), h, (int)(o - objs), arg(3) == 1, arg(4) != 0);
+        o->auto_reset = arg(3) == 1; o->signaled = arg(4) != 0;                          // EventType 1 = synchronization, then InitialState
+    }
     return st;
 }
 // NtCreateDirectoryObject(handle *, access, OBJECT_ATTRIBUTES *): an existing name is a collision, as in the kernel.
@@ -650,6 +654,7 @@ static uint32_t event_state(unsigned set)
 
     if (!o) return STATUS_INVALID_HANDLE;
     if (o->type != OB_EVENT) return 0xC0000024u;
+    if (K.trace) fprintf(stderr, "  event state handle %#x object %d set %u\n", arg(0), (int)(o - objs), set);
     if (arg(1) && in_guest(arg(1), 4)) wr32(arg(1), (uint32_t)o->signaled);
     o->signaled = (int)set;
     if (set) wake_check();
@@ -2365,7 +2370,7 @@ static uint32_t sys_wait_for_multiple_objects(kernel *k)
         object *o = ob_from_handle(rd32(hp + 4 * i));
 
         if (!o) return STATUS_INVALID_HANDLE;
-        if (K.trace) fprintf(stderr, "  wait[%u] handle %#x type %s\n", i, rd32(hp + 4 * i), ob_type_name(o->type));
+        if (K.trace) fprintf(stderr, "  wait[%u] handle %#x type %s object %d\n", i, rd32(hp + 4 * i), ob_type_name(o->type), (int)(o - objs));
         ix[i] = (int)(o - objs);
     }
     return do_wait(ix, (int)n, arg(2) == 0, arg(4));
