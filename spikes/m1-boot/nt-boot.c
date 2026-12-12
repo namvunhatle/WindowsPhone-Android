@@ -2326,17 +2326,36 @@ static uint32_t sys_query_virtual_memory(kernel *k)
         if (ret) wr32(ret, 12);
         return STATUS_SUCCESS;
     }
+    // A view of a section: the whole view is one region.
+    const sview *sv = NULL;
+    for (int i = 0; i < nsviews; i++)
+        if (sviews[i].proc == curproc && addr >= sviews[i].base && addr < sviews[i].base + sviews[i].size) sv = &sviews[i];
+    if (cls == 3) { // MemoryRegionInformation: AllocationBase, AllocationProtect, RegionType, RegionSize, CommitSize
+        uint32_t abase = sv ? sv->base : m ? m->base : (addr & ~0xfffu);
+        uint32_t rsize = sv ? sv->size : m ? m->size : 0x1000;
+        uint32_t rtype = sv ? 0x8 : m ? 0x4 : 0x1;       // MappedPageFile / MappedImage / Private
+
+        if (len < 20 || !in_guest(buf, 20)) return 0xC0000004u;
+        wr32(buf, abase);
+        wr32(buf + 4, 4);                                // PAGE_READWRITE
+        wr32(buf + 8, rtype);
+        wr32(buf + 12, rsize);
+        wr32(buf + 16, rsize);
+        if (ret && in_guest(ret, 4)) wr32(ret, 20);
+        return STATUS_SUCCESS;
+    }
     if (cls == 0) { // MemoryBasicInformation
         uint32_t page = addr & ~0xfffu, end = m ? m->base + m->size : page + 0x1000;
 
+        if (sv) end = sv->base + sv->size;
         if (len < 28 || !in_guest(buf, 28)) return 0xC0000004u;
         wr32(buf, page);                         // BaseAddress
-        wr32(buf + 4, m ? m->base : page);       // AllocationBase
+        wr32(buf + 4, sv ? sv->base : m ? m->base : page); // AllocationBase
         wr32(buf + 8, 4);                        // AllocationProtect: PAGE_READWRITE
         wr32(buf + 12, end - page);              // RegionSize
         wr32(buf + 16, 0x1000);                  // State: MEM_COMMIT
         wr32(buf + 20, 4);                       // Protect
-        wr32(buf + 24, m ? 0x1000000 : 0x20000); // Type: MEM_IMAGE or MEM_PRIVATE
+        wr32(buf + 24, sv ? 0x40000 : m ? 0x1000000 : 0x20000); // Type: MEM_MAPPED, MEM_IMAGE or MEM_PRIVATE
         if (ret) wr32(ret, 28);
         return STATUS_SUCCESS;
     }

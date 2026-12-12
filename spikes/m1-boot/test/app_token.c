@@ -10,6 +10,7 @@ __declspec(dllimport) NTSTATUS NtQueryInformationToken(HANDLE token, unsigned cl
 __declspec(dllimport) NTSTATUS NtCreateEvent(HANDLE *h, unsigned access, void *oa, unsigned type, unsigned char initial);
 __declspec(dllimport) NTSTATUS NtQueryEvent(HANDLE h, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtCreateDirectoryObject(HANDLE *h, unsigned access, void *oa);
+__declspec(dllimport) NTSTATUS NtQueryVirtualMemory(HANDLE process, void *addr, unsigned cls, void *buf, unsigned length, unsigned *return_length);
 __declspec(dllimport) NTSTATUS NtAdjustPrivilegesToken(HANDLE token, unsigned char disable_all, void *new_state, unsigned length,
                                                        void *previous, unsigned *return_length);
 
@@ -47,6 +48,15 @@ void app_main(void)
         ok = ok && NtCreateDirectoryObject(&d2, 0xf000f, &oa) == (NTSTATUS)0xC0000035;
         oa.attr = 0xc0;
         ok = ok && NtCreateDirectoryObject(&d3, 0xf000f, &oa) == 0x40000000 && d3 != 0;
+    }
+
+    // NtQueryVirtualMemory class 3 (MemoryRegionInformation) on an address inside the image: base, protect, type (mapped image), sizes
+    {
+        static unsigned char page[0x1000] __attribute__((aligned(0x1000)));
+        unsigned ri[5];
+
+        ok = ok && NtQueryVirtualMemory((HANDLE)-1, page + 0x10, 3, ri, sizeof ri, &retlen) == 0 && retlen == 20;
+        ok = ok && ri[0] == 0x400000 && ri[2] == 4 && ri[3] != 0 && ri[3] == ri[4];
     }
 
     NtTerminateProcess((HANDLE)-1, ok ? 42 : 1);

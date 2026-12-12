@@ -33,6 +33,7 @@ STUB(NtAdjustPrivilegesToken, 27)
 STUB(NtQueryInformationToken, 28)
 STUB(NtQueryEvent, 29)
 STUB(NtCreateDirectoryObject, 30)
+STUB(NtQueryVirtualMemory, 31)
 
 // LdrInitializeThunk(context): the real one finishes with NtContinue(context).
 STUB(LdrInitializeThunk, 2)
