@@ -2,26 +2,45 @@
 
 Measured on the target device. Source: [spikes/m0-probe](../spikes/m0-probe). Fill in from `results/<model>.txt`.
 
-Device: Nothing Phone 3 (Snapdragon 8s Gen 4), Android build: _TBD_, kernel: _TBD_
+Device: Nothing Phone 3 (model A024, SoC SM8735), Android 17 (SDK 37), build `C5.0-261127-1550`, kernel `6.6.127-android15-8-g48ecd0dc7be8-ab16146939-4k` (aarch64, 4 KiB pages, 11.4 GB RAM). Measured 2026-12-12.
 
 ## M0.1 Probe
 
-| Probe | Expected | `adb shell` | App context |
+How it was run:
+
+- `adb shell`: `spikes/m0-probe/run.sh` (static `probe`, ET_EXEC linked at `0x7f00000000`), pushed to `/data/local/tmp/m0-probe`.
+- App context: Termux (`untrusted_app`), `~/probe-pie ~/hello-armv7`. Termux's exec wrapper rejects ET_EXEC (`unexpected e_type: 2`), so the same source was built as static-pie (`make build/probe-pie`).
+
+| Probe | Expected | `adb shell` | App context (Termux) |
 | --- | --- | --- | --- |
-| `selinux.context` | `shell` / `untrusted_app` | _TBD_ | _TBD_ |
-| `cpu.parts` | Cortex-X4 / A720 / A520 | _TBD_ | _TBD_ |
-| `aarch32.exec` | `no(errno 8)` (no AArch32) | _TBD_ | _TBD_ |
-| `cpu.lse`, `cpu.pauth`, `cpu.mte`, `cpu.bti` | yes | _TBD_ | _TBD_ |
-| `seccomp.inherited_mode` | 2 in apps (zygote filter) | _TBD_ | _TBD_ |
-| `seccomp.trap_by_ip` | yes | _TBD_ | _TBD_ |
-| `seccomp.user_notif` | yes | _TBD_ | _TBD_ |
-| `ptrace.traceme`, `ptrace.sysemu` | yes | _TBD_ | _TBD_ |
-| `jit.rw_then_rx` | yes | _TBD_ | _TBD_ |
-| `jit.mmap_rwx` | no in apps | _TBD_ | _TBD_ |
-| `jit.memfd_dual_map` | yes | _TBD_ | _TBD_ |
-| `lowmem.*` | yes | _TBD_ | _TBD_ |
-| `android.phantom_limit` | lift needed | _TBD_ | _TBD_ |
+| `selinux.context` | `shell` / `untrusted_app` | `u:r:shell:s0` | `u:r:untrusted_app:s0:c108,c257,c512,c768` |
+| `cpu.parts` | Cortex-X4 / A720 / A520 | `0xd81,0xd82` | `0xd81,0xd82` |
+| `aarch32.exec` | `no(errno 8)` (no AArch32) | `no(errno 8)` | `no(errno 13)` |
+| `cpu.lse`, `cpu.pauth`, `cpu.bti` | yes | yes, yes, yes | yes, yes, yes |
+| `cpu.mte` | yes | no | no |
+| `seccomp.inherited_mode` | 2 in apps (zygote filter) | 0 | 2 (1 filter) |
+| `seccomp.trap_by_ip` | yes | yes | yes |
+| `seccomp.user_notif` | yes | yes | yes |
+| `ptrace.traceme`, `ptrace.sysemu` | yes | yes, yes | yes, yes |
+| `jit.rw_then_rx` | yes | yes | yes |
+| `jit.mmap_rwx` | no in apps | yes | yes (see note) |
+| `jit.memfd_dual_map` | yes | yes | yes |
+| `lowmem.*` (64k map, reserve 0-2G, 2G-4G) | yes | yes | yes |
+| `android.phantom_limit` | lift needed | `null` (unset) | not measurable from app |
+
+Raw output: `spikes/m0-probe/results/A024.txt` and `A024-app.txt` (git-ignored; attached to the PR description).
+
+### Notes
+
+- `aarch32.exec` in the app domain returns `EACCES` (13), not `ENOEXEC` (8). Both mean the binary did not run, but 13 means a policy or file-permission check fired first, so "no AArch32" is shown only by the shell result. Re-check from a real app with a target SDK of 29 or higher.
+- `jit.mmap_rwx=yes` in Termux is not representative: Termux targets an old SDK with a permissive SELinux domain. The shipped app should be assumed not to get RWX and use RW then RX or the memfd dual map, which both work.
+- `android.phantom_limit` and `settings_enable_monitor_phantom_procs` read `null`, so no override is set and the platform default applies. The limit still needs to be tested with real child processes.
+- `cpu.mte=no`: MTE is not exposed on this device.
 
 ### Conclusions
 
-_TBD: translator mandatory? interception mechanism (`SECCOMP_RET_TRAP`, user notification or `ptrace`)? JIT strategy (RW/RX or dual map)? 32-bit address space available?_
+- Translator is mandatory: the CPU has no AArch32 at EL0 (`aarch32.exec` fails, no `aarch32` in hwcap).
+- Interception: `SECCOMP_RET_TRAP` by instruction pointer and seccomp user notification both work in an app, as does `ptrace` with `PTRACE_SYSEMU`. An app already inherits one zygote seccomp filter, and ours stacks on top of it.
+- JIT: RW then RX and memfd dual mapping both work; plan on one of these, not RWX.
+- 32-bit address space: mapping below 4 GiB works (`lowmem.*` all yes), including a 64 KiB-aligned map, so a 32-bit guest fits.
+- Open: phantom-process limit behaviour, and `aarch32.exec` and RWX rechecked from a proper app build.
