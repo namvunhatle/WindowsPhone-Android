@@ -15,6 +15,16 @@ Nam accepted build 10586 (not the final 15254.603) for now:
 The URL comes from the Internet Archive listing (file seen by the maintainer);
 it could not be fetched from CI/cloud. FFU -> DLL extraction on macOS is still TODO.
 
+## Extracting on macOS/Linux (no Windows needed)
+
+`scripts/ffu_extract.py` reads the FFU itself (Python 3 only), finds the `MainOS` partition in the GPT and writes it as a raw image; 7-Zip then reads the NTFS inside. Tested against a synthetic FFU only, so a real image may expose differences: report the error text.
+
+    brew install sevenzip                                   # macOS; provides 7zz
+    scripts/ffu_extract.py firmware/<image>.ffu --list      # partitions
+    scripts/ffu_extract.py firmware/<image>.ffu --dlls firmware/dlls   # MainOS image + ntdll.dll etc., prints SHA-256
+
+The MainOS image (several GB) is written next to `firmware/dlls`; delete it afterwards. Everything under `firmware/` is git-ignored.
+
 ## Direct download sources (UNVERIFIED from CI/cloud: hosts were unreachable)
 WDRT is Windows-only. On macOS, fetch the `.ffu` directly with `curl -L -C - -o firmware/<name>.ffu <url>`:
 - Internet Archive collection `W10M_FFUs`, e.g.

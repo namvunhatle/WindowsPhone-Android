@@ -12,6 +12,9 @@ LINK   := lld-link /machine:arm /nodefaultlib /subsystem:console
 $(BUILD)/nt-run: nt-run.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h | $(BUILD)
 	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-run.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
 
+$(BUILD)/pe-info: pe-info.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h | $(BUILD)
+	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) pe-info.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+
 $(BUILD)/%.obj: %.c | $(BUILD)
 	$(CLANG) $(CL) -c $< -o $@
 
@@ -21,8 +24,9 @@ $(BUILD)/ntdll.dll: $(BUILD)/ntdll_stub.obj
 $(BUILD)/hello-nt.exe: $(BUILD)/hello-nt.obj $(BUILD)/ntdll.dll
 	$(LINK) /base:0x400000 /entry:app_main /out:$@ $(BUILD)/hello-nt.obj $(BUILD)/ntdll.lib
 
-test: $(BUILD)/nt-run $(BUILD)/hello-nt.exe
+test: $(BUILD)/nt-run $(BUILD)/pe-info $(BUILD)/hello-nt.exe
 	$(BUILD)/nt-run $(BUILD)/hello-nt.exe > $(BUILD)/out.txt; test $$? -eq 42
+	$(BUILD)/pe-info -v $(BUILD)/ntdll.dll | grep -q '^      1  NtWriteFile$$' && echo "ok: pe-info decoded the NtWriteFile stub"
 	echo "hello from NT" | cmp - $(BUILD)/out.txt && echo "ok: hello-nt.exe printed through NtWriteFile and exited through NtTerminateProcess"
 
 # Static-pie binaries for an aarch64 Linux/Android device (no libc on the device needed; works from adb shell and Termux).
