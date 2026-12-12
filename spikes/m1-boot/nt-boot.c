@@ -432,6 +432,13 @@ static uint32_t sys_query_system_information(kernel *k)
             wr16(buf + 2, 0x0f);         // level
         }
         break;
+    case 0x37: // SystemNumaProcessorMap: highest node 0, one node owning processor 0
+        need = 264;
+        if (len >= need && in_guest(buf, need)) {
+            memset(K.cpu.mem + buf, 0, need);
+            wr32(buf + 8, 1);            // ActiveProcessorsAffinityMask of node 0
+        }
+        break;
     case 0x32: // SystemRangeStart
         need = 4;
         if (len >= need && in_guest(buf, need)) wr32(buf, 0x80000000u);
