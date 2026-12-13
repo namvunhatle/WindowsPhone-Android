@@ -162,6 +162,7 @@ static void build_kuser_mem(uint8_t *mem)
     mem_wr16(mem, KUSER + 0x2e, 0x01c4);
     for (size_t i = 0; root[i]; i++) mem_wr16(mem, KUSER + 0x30 + 2 * (uint32_t)i, (uint16_t)root[i]);
     mem_wr32(mem, KUSER + 0x260, 10586);                   // NtBuildNumber
+    mem_wr32(mem, KUSER + 0x2e8, 0x80000);                 // NumberOfPhysicalPages (as SystemBasicInformation says)
     mem_wr32(mem, KUSER + 0x264, 1);                       // NtProductType
     mem[KUSER + 0x268] = 1;                                // ProductTypeIsValid
     mem_wr16(mem, KUSER + 0x26a, 5);                       // NativeProcessorArchitecture: ARM
@@ -2142,6 +2143,15 @@ static uint32_t sys_create_user_process(kernel *k)
     }
     build_kuser_mem(p->mem);
     build_peb_mem(p->mem, image_base);
+    // PEB.CsrServerReadOnlySharedMemoryBase (+0x248): where csrss maps the shared section. The kernel hands it to every new process;
+    // kernelbase derives BaseStaticServerData from it (the client view base minus this, plus the server's pointer).
+    for (int q = 0; q < nprocs; q++) {
+        uint32_t v;
+
+        if (q == pi || !procs[q].mem || procs[q].exited) continue;
+        memcpy(&v, procs[q].mem + PEB + 0x248, 4);
+        if (v) { mem_wr32(p->mem, PEB + 0x248, v); break; }
+    }
     p->image_base = image_base;
 
     // The first thread starts at the image entry, as the kernel's does, with PEB as its argument.
@@ -2287,7 +2297,7 @@ static uint32_t sys_query_information_token(kernel *k)
         if (ret && in_guest(ret, 4)) wr32(ret, 4);
         return STATUS_SUCCESS;
     }
-    if (cls == 12 || cls == 15 || cls == 18 || cls == 20 || cls == 24 || cls == 29) { // one ULONG: session id, sandbox inert, elevation type,
+    if (cls == 12 || cls == 15 || cls == 18 || cls == 20 || cls == 24 || cls == 29 || cls == 0x28 || cls == 0x2a) { // one ULONG: session id, sandbox inert, elevation type,
         if (len < 4 || !in_guest(buf, 4)) {                                              // elevation, virtualization allowed, is AppContainer
             if (ret && in_guest(ret, 4)) wr32(ret, 4);
             return 0xC0000023u;
@@ -2309,6 +2319,31 @@ static uint32_t sys_status_access_denied(kernel *k) { (void)k; return 0xC0000022
 
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
 
+// NtAllocateLocallyUniqueId(LUID *): a counter, starting above the well-known LUIDs (0x3e7 system, 0x3e4 network service, ...).
+static uint32_t sys_allocate_luid(kernel *k)
+{
+    static uint32_t next_luid = 0x1000;
+
+    (void)k;
+    if (!in_guest(arg(0), 8)) return STATUS_ACCESS_VIOLATION;
+    wr32(arg(0), next_luid++);
+    wr32(arg(0) + 4, 0);
+    return STATUS_SUCCESS;
+}
+
+// NtSetTimer2(timer, due time *, period *, parameters *): timers are plain objects here and never fire; the call is accepted so the
+// thread pool (TpSetTimer) goes on. Only long timeouts have been seen (a 30 s relative due time from dwminit).
+static uint32_t sys_set_timer2(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (K.trace) fprintf(stderr, "nt-boot: NtSetTimer2 handle %#x due %#x:%#x (never fires)\n", arg(0),
+                         in_guest(arg(1), 8) ? rd32(arg(1) + 4) : 0, in_guest(arg(1), 8) ? rd32(arg(1)) : 0);
+    return STATUS_SUCCESS;
+}
+
 // NtTerminateProcess(handle, status): 0 / -1 / a process handle; the calling process ends when its threads do.
 static uint32_t sys_terminate_process(kernel *k)
 {
@@ -2316,6 +2351,18 @@ static uint32_t sys_terminate_process(kernel *k)
 
     (void)k;
     if (pi < 0) return STATUS_INVALID_HANDLE;
+    if (K.trace && arg(1) != 0 && arg(1) != 0xC0000409u && pi == curproc) {      // an error exit: who called it
+        char b[160];
+        uint32_t fp = K.cpu.r[11];
+
+        fprintf(stderr, "nt-boot: NtTerminateProcess(%#x) from %s; TEB %#x LastErrorValue %#x LastStatusValue %#x\n", arg(1),
+                symbolize(K.cpu.r[14], b, sizeof b), K.cpu.tpidrurw, rd32(K.cpu.tpidrurw + 0x34), rd32(K.cpu.tpidrurw + 0x1250));
+        for (int d = 0; d < 16 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+            fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+            if (rd32(fp) <= fp) break;
+            fp = rd32(fp);
+        }
+    }
     if (arg(1) == 0xC0000409u && pi == curproc) {        // STATUS_STACK_BUFFER_OVERRUN: a fail fast; show where it came from
         uint32_t sp = K.cpu.r[13];
         char buf[160];
@@ -2416,6 +2463,24 @@ static uint32_t sys_query_information_process(kernel *k)
         if (ret) wr32(ret, 24);
         return STATUS_SUCCESS;
     }
+    if (cls == 3) { // ProcessVmCounters: VM_COUNTERS_EX (0x30 bytes on ARM32); a small, plausible working set, nothing paged out
+        uint32_t n = len < 0x30 ? len : 0x30;
+
+        if (len < 0x2c || !in_guest(buf, n)) return 0xC0000004u;
+        memset(K.cpu.mem + buf, 0, n);
+        wr32(buf + 0x00, 0x1000000); wr32(buf + 0x04, 0x1000000);     // PeakVirtualSize, VirtualSize
+        wr32(buf + 0x14, 0x400000); wr32(buf + 0x18, 0x400000);       // PeakWorkingSetSize, WorkingSetSize
+        wr32(buf + 0x20, 0x400000); wr32(buf + 0x24, 0x400000);       // QuotaPeakPagedPoolUsage... (small)
+        if (ret) wr32(ret, n);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 1) { // ProcessQuotaLimits: QUOTA_LIMITS, no quota (GlobalMemoryStatusEx takes the page file limit from it)
+        if (len < 0x20 || !in_guest(buf, 0x20)) return 0xC0000004u;
+        memset(K.cpu.mem + buf, 0, 0x20);
+        wr32(buf + 0, 0xffffffffu); wr32(buf + 4, 0xffffffffu); wr32(buf + 16, 0xffffffffu);   // paged, non-paged pool, page file limits
+        if (ret) wr32(ret, 0x20);
+        return STATUS_SUCCESS;
+    }
     if (cls == 0x18) { // ProcessSessionInformation: the session id (everything here is session 0)
         if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
         wr32(buf, 0);
@@ -2500,6 +2565,13 @@ static uint32_t sys_query_system_information(kernel *k)
             wr32(buf + 12, rd32(KUSER + 0x18));
         }
         break;
+    case 0x7b: // memory list counts (GlobalMemoryStatusEx reads the first ULONG as the available pages, 100 <= it <= NumberOfPhysicalPages)
+        need = 16;
+        if (len >= need && in_guest(buf, need)) {
+            memset(K.cpu.mem + buf, 0, need);
+            wr32(buf, 0x60000);          // available pages: three quarters of the 0x80000
+        }
+        break;
     case 0x23: // SystemKernelDebuggerInformation: KernelDebuggerEnabled 0, KernelDebuggerNotPresent 1
         need = 2;
         if (len >= need && in_guest(buf, need)) { K.cpu.mem[buf] = 0; K.cpu.mem[buf + 1] = 1; }
@@ -2527,6 +2599,17 @@ static uint32_t sys_query_system_information(kernel *k)
         break;
     default:
         fprintf(stderr, "nt-boot: NtQuerySystemInformation class %#x (buffer %u bytes) not handled\n", cls, len);
+        if (K.trace) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    caller chain: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 12 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
         return STATUS_INVALID_INFO_CLASS;
     }
     if (ret && in_guest(ret, 4)) wr32(ret, need);
@@ -2659,7 +2742,7 @@ static uint32_t sys_hard_error(kernel *k)
 // Time is virtual when every thread sleeps: the clock jumps to the first deadline instead of waiting.
 
 #define MAX_WAIT 16
-#define MAX_FACTORIES 16
+#define MAX_FACTORIES 64
 #define MAX_WORKERS 8
 
 enum { TS_FREE, TS_READY, TS_RUNNING, TS_BLOCKED, TS_SUSPENDED, TS_DEAD };
@@ -2676,6 +2759,7 @@ typedef struct {
     int port;                   // WK_PORT, WK_FACTORY: the completion port object
     uint32_t cap;               // WK_FACTORY: capacity (in packets) of the buffer out[0]
     uint32_t attrs;             // WK_ALPC: the receive message attributes buffer (0: none)
+    uint32_t cinfo, clen;       // WK_CONNECT of a legacy NtConnectPort: the raw connection information buffer and its length pointer
     uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*; WK_ALPC message*, length*, request id (0: any); WK_CONNECT message*, length*
     int obj;                    // the thread's own object
     int fac, fresh;             // worker thread of this factory; has not asked for work yet
@@ -3722,9 +3806,18 @@ static int rpc_respond(const amsg *m, amsg *r)
     memset(r, 0, sizeof *r);
     r->type = ALPC_REPLY;
     r->id = m->id;
-    r->len = m->len;
+    if (rd32_buf(m->data) == 0 && m->len >= 16) {
+        // LRPC request (type 0, flags at +8, call id at +12): the answer is a response (type 3, rpcrt4's 0x2fe28 checks the type,
+        // the call id and a length of at least 0x18 data bytes) whose stub data starts at +24: here a single NTSTATUS, 0.
+        r->len = 28;
+        wr32_buf(r->data, 3);
+        wr32_buf(r->data + 12, rd32_buf(m->data + 12));
+        wr32_buf(r->data + 24, 0);
+        fprintf(stderr, "nt-boot: RPC call id %u answered with status 0\n", rd32_buf(m->data + 12));
+        return 0;
+    }
+    r->len = m->len;                                            // bind: the same bytes come back and rpcrt4 takes them as accepted
     memcpy(r->data, m->data, m->len);
-    if (rd32_buf(m->data) == 0) r->data[0] = 2;                 // request -> response (guess)
     return 0;
 }
 
@@ -3780,6 +3873,7 @@ static uint32_t alpc_connect_impl(uint32_t name)
     t->deadline = deadline_from(arg(10));
     t->state = TS_BLOCKED;
     t->wait = WK_CONNECT;
+    t->cinfo = t->clen = 0;
     t->port = c;
     t->out[0] = msg; t->out[1] = arg(7); t->out[2] = 0;
     alpc_post(server, &m);
@@ -3798,6 +3892,8 @@ static uint32_t sys_alpc_connect_port_ex(kernel *k)
 
 // NtAlpcAcceptConnectPort(handle *, connection port, flags, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, context,
 // PORT_MESSAGE *connection request (also the reply), message attrs, accept).
+static uint32_t rd32_buf_of(const uint8_t *mem, uint32_t a) { uint32_t v; memcpy(&v, mem + a, 4); return v; }
+
 static uint32_t alpc_accept(object *cp, uint32_t outh, uint32_t pctx, uint32_t reqmsg, int accept)
 {
     uint32_t st;
@@ -3806,6 +3902,11 @@ static uint32_t alpc_accept(object *cp, uint32_t outh, uint32_t pctx, uint32_t r
 
     if (!cp || cp->type != OB_PORT || ap[cp - objs].kind != 1) return STATUS_INVALID_HANDLE;
     for (unsigned i = 0; i < 32; i++) if (id && alpc_pend[i].id == id) { client = alpc_pend[i].client; alpc_pend[i].id = 0; break; }
+    if (K.trace && reqmsg && in_guest(reqmsg, 0x40)) {
+        fprintf(stderr, "nt-boot: ALPC accept %u reply message at %#x, data length %u:", id, reqmsg, rd32(reqmsg) & 0xffff);
+        for (unsigned i = 0; i < 0x28; i++) fprintf(stderr, " %02x", K.cpu.mem[reqmsg + ALPC_HDR + i]);
+        fputc('\n', stderr);
+    }
     if (client < 0) return 0xC000000Du;                                  // STATUS_INVALID_PARAMETER
     for (int i = 0; i < MAX_THREADS; i++)
         if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_CONNECT && thr[i].port == client) { ci = i; break; }
@@ -3826,10 +3927,25 @@ static uint32_t alpc_accept(object *cp, uint32_t outh, uint32_t pctx, uint32_t r
             alpc_read(reqmsg, &reply);
             reply.type = 0;
             alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], 0, &reply);    // the reply data returns in the client's connection message
+            if (thr[ci].cinfo && thr[ci].clen) {                             // legacy connect: raw bytes in the connection information buffer
+                uint8_t *cm = thread_mem(ci);
+                uint32_t cap = rd32_buf_of(cm, thr[ci].clen), n = reply.len < cap ? reply.len : cap;
+
+                if (n && thr[ci].cinfo + n <= GUEST_SIZE) memcpy(cm + thr[ci].cinfo, reply.data, n);
+                if (thr[ci].clen + 4 <= GUEST_SIZE) memcpy(cm + thr[ci].clen, &n, 4);
+            }
             if (thr[ci].attrs && ap[client].vbase) {                         // legacy connect: ViewRemoteBase of the client view, and the server view
                 uint8_t *cm = thread_mem(ci);
 
                 if (thr[ci].attrs + 0x18 <= GUEST_SIZE) memcpy(cm + thr[ci].attrs + 0x14, &ap[client].vbase, 4);
+                // The server view (REMOTE_PORT_VIEW: Length, ViewSize, ViewBase) is where the section sits in the server: ntdll keeps it in
+                // PEB.CsrServerReadOnlySharedMemoryBase and kernelbase rebases BaseStaticServerData with it.
+                if (thr[ci].out[2] && thr[ci].out[2] + 12 <= GUEST_SIZE && rd32_buf_of(cm, thr[ci].out[2]) >= 12) {
+                    uint32_t vs = ap[client].vsize ? ap[client].vsize : rd32_buf_of(cm, thr[ci].attrs + 0xc);
+
+                    memcpy(cm + thr[ci].out[2] + 4, &vs, 4);
+                    memcpy(cm + thr[ci].out[2] + 8, &ap[client].vbase, 4);
+                }
             }
             wake(ci, STATUS_SUCCESS);
         }
@@ -3922,7 +4038,8 @@ static uint32_t sys_connect_port(kernel *k)
     t->state = TS_BLOCKED;
     t->wait = WK_CONNECT;
     t->port = c;
-    t->out[0] = 0; t->out[1] = 0; t->out[2] = 0;
+    t->cinfo = info; t->clen = lenp;
+    t->out[0] = 0; t->out[1] = 0; t->out[2] = arg(4);                    // out[2]: the REMOTE_PORT_VIEW the accept fills in
     alpc_post(server, &m);
     return SVC_BLOCKED;
 }
@@ -4190,6 +4307,9 @@ static const svc_impl impls[] = {
     { "NtRemoveIoCompletion", sys_remove_io_completion },
     { "NtCreateTimer", sys_create_object },
     { "NtCreateTimer2", sys_create_object },
+    { "NtSetTimer2", sys_set_timer2 },
+    { "NtAllocateLocallyUniqueId", sys_allocate_luid },
+    { "NtCancelTimer2", sys_ok },
     { "NtSetInformationWorkerFactory", sys_set_information_worker_factory },
     { "NtShutdownWorkerFactory", sys_ok },
     { "NtTraceControl", sys_status_not_supported },
