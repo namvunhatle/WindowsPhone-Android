@@ -23,6 +23,7 @@ DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", 
         "csrsrv.dll",                                # csrss.exe imports it
         "basesrv.dll", "winsrv.dll", "conkbd.dll",  # the subsystem DLLs smss loads to start a session
         "sechost.dll", "kernel32legacy.dll", "advapi32legacy.dll",  # wininit loads these through RPCRT4 and the API sets (not static imports of the files above)
+        "dwminit.dll",                               # wininit loads it (the shell compositor start); --deps pulls what it imports
         "wininit.exe",                               # the session manager's initial command (it searches System32 for it)
         "apisetschema.dll",                          # the API set schema ntdll resolves api-ms-win-* imports with
         "locale.nls",                                # locale data the kernel maps for NtInitializeNlsFiles

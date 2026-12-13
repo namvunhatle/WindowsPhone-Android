@@ -1182,7 +1182,7 @@ static object *seed_key(const char *path)
 
 static void reg_seed(void)
 {
-    static const char *plain[] = { "\\Registry\\Machine\\Hardware", "\\Registry\\Machine\\Hardware\\Description", "\\Registry\\Machine\\Hardware\\DeviceMap",
+    static const char *plain[] = { "\\Registry", "\\Registry\\Machine", "\\Registry\\User", "\\Registry\\Machine\\Hardware", "\\Registry\\Machine\\Hardware\\Description", "\\Registry\\Machine\\Hardware\\DeviceMap",
                                    "\\Registry\\Machine\\Hardware\\ResourceMap", "\\Registry\\Machine\\Hardware\\Description\\System\\CentralProcessor" };
     object *o;
 
@@ -2197,6 +2197,17 @@ static uint32_t sys_terminate_process(kernel *k)
 
     (void)k;
     if (pi < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) == 0xC0000409u && pi == curproc) {        // STATUS_STACK_BUFFER_OVERRUN: a fail fast; show where it came from
+        uint32_t sp = K.cpu.r[13];
+        char buf[160];
+
+        fprintf(stderr, "nt-boot: fail fast in pid %#x, code words at r1 %#x; code addresses on the stack:\n", procs[pi].pid, K.cpu.r[1]);
+        for (uint32_t i = 0; i < 160 && in_guest(sp + 4 * i, 4); i++) {
+            const char *sym = symbolize(rd32(sp + 4 * i), buf, sizeof buf);
+
+            if (sym && strncmp(sym, "0x", 2) != 0) fprintf(stderr, "    [sp+%#x] %s\n", 4 * i, sym);
+        }
+    }
     process_terminate(pi, arg(1));
     return pi == curproc ? SVC_BLOCKED : STATUS_SUCCESS;
 }
@@ -2289,6 +2300,18 @@ static uint32_t sys_query_information_process(kernel *k)
         if (ret) wr32(ret, 4);
         return STATUS_SUCCESS;
     }
+    if (cls == 12) { // DefaultHardErrorMode
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, 0);
+        if (ret) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 7 || cls == 0x1e || cls == 0x1f) { // DebugPort, DebugObjectHandle, DebugFlags: nothing debugs the process
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, cls == 0x1f ? 1 : 0);                              // DebugFlags 1: not being debugged ("inherit" flag set)
+        if (ret) wr32(ret, 4);
+        return cls == 0x1e ? 0xC0000353u : STATUS_SUCCESS;            // no debug object: STATUS_PORT_NOT_SET
+    }
     if (cls == 26 || cls == 34 || cls == 36) { // Wow64Information, ExecuteFlags, Cookie: one 32-bit value
         if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
         wr32(buf, cls == 26 ? 0 : cls == 34 ? 0x22 : 0x5a17c0de);
@@ -2354,6 +2377,10 @@ static uint32_t sys_query_system_information(kernel *k)
             wr32(buf + 8, rd32(KUSER + 0x14));            // CurrentTime
             wr32(buf + 12, rd32(KUSER + 0x18));
         }
+        break;
+    case 0x23: // SystemKernelDebuggerInformation: KernelDebuggerEnabled 0, KernelDebuggerNotPresent 1
+        need = 2;
+        if (len >= need && in_guest(buf, need)) { K.cpu.mem[buf] = 0; K.cpu.mem[buf + 1] = 1; }
         break;
     case 9: // SystemFlagsInformation: no global debug flags
         need = 4;
@@ -3447,6 +3474,41 @@ static uint32_t sys_set_default_hard_error_port(kernel *k)
     return ob_from_handle(arg(0)) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
 }
 
+// NtQueryDebugFilterState(component, level): FALSE, so DbgPrint output is dropped before it raises an exception.
+static uint32_t sys_query_debug_filter_state(kernel *k) { (void)k; return 0; }
+
+// NtQuerySystemTime(LARGE_INTEGER *): the system time of the KUSER data (the clock is virtual and does not move on its own).
+static uint32_t sys_query_system_time(kernel *k)
+{
+    (void)k;
+    if (!in_guest(arg(0), 8)) return STATUS_ACCESS_VIOLATION;
+    wr32(arg(0), rd32(KUSER + 0x14));
+    wr32(arg(0) + 4, rd32(KUSER + 0x18));
+    return STATUS_SUCCESS;
+}
+
+// NtQuerySecurityObject(handle, SecurityInformation, descriptor, length, return length *): every object has the same
+// self-relative descriptor: owner and group SYSTEM, a DACL that gives Everyone full access (72 bytes).
+static uint32_t sys_query_security_object(kernel *k)
+{
+    static const uint8_t sd[72] = {
+        1, 0, 0x04, 0x80,  0x14, 0, 0, 0,  0x20, 0, 0, 0,  0, 0, 0, 0,  0x2c, 0, 0, 0,   // revision, control, owner, group, sacl, dacl offsets
+        1, 1, 0, 0, 0, 0, 0, 5, 0x12, 0, 0, 0,                                              // owner S-1-5-18
+        1, 1, 0, 0, 0, 0, 0, 5, 0x12, 0, 0, 0,                                              // group S-1-5-18
+        2, 0, 28, 0, 1, 0, 0, 0,                                                            // ACL: revision 2, size 28, one ACE
+        0, 0, 20, 0, 0, 0, 0, 0x10,                                                         // ACCESS_ALLOWED_ACE with GENERIC_ALL
+        1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,                                                 // Everyone S-1-1-0
+    };
+
+    (void)k;
+    if (!ob_from_handle(arg(0))) return STATUS_INVALID_HANDLE;
+    if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), sizeof sd);
+    if (arg(3) < sizeof sd) return 0xC0000023u;                    // STATUS_BUFFER_TOO_SMALL
+    if (!in_guest(arg(2), sizeof sd)) return STATUS_ACCESS_VIOLATION;
+    memcpy(K.cpu.mem + arg(2), sd, sizeof sd);
+    return STATUS_SUCCESS;
+}
+
 static uint32_t sys_alpc_create_port(kernel *k)
 {
     uint32_t st = ob_create(1, OB_PORT, "NtAlpcCreatePort");
@@ -3842,6 +3904,9 @@ static const svc_impl impls[] = {
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
+    { "NtQuerySecurityObject", sys_query_security_object },
+    { "NtQuerySystemTime", sys_query_system_time },
+    { "NtQueryDebugFilterState", sys_query_debug_filter_state },
     { "NtConnectPort", sys_connect_port },
     { "NtAcceptConnectPort", sys_accept_connect_port },
     { "NtCompleteConnectPort", sys_complete_connect_port },
@@ -3963,8 +4028,8 @@ static int do_syscall(void)
         }
         if (result != 0xfffffffeu && result != SVC_BLOCKED) K.cpu.r[0] = result;
         if (K.trace)
-            fprintf(stderr, "svc %-34s tid %#x (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, rd32(K.cpu.tpidrurw + 0x24),
-                    a[0], a[1], a[2], a[3], a[4], a[5], result == 0xfffffffeu ? K.cpu.r[0] : result);
+            fprintf(stderr, "svc %-34s tid %#x (%#x %#x %#x %#x %#x %#x) -> %#x  insn %llu\n", name, rd32(K.cpu.tpidrurw + 0x24),
+                    a[0], a[1], a[2], a[3], a[4], a[5], result == 0xfffffffeu ? K.cpu.r[0] : result, (unsigned long long)K.cpu.icount);
         return 0;
     }
     if ((num & 0xf000u) == 0x1000u) {
