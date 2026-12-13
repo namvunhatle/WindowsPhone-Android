@@ -3667,6 +3667,23 @@ static uint32_t sys_release_worker_factory_worker(kernel *k)
     return STATUS_SUCCESS;
 }
 
+static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout);
+
+// WORKER_FACTORY_DEFERRED_WORK { PORT_MESSAGE *AlpcSendMessage; HANDLE AlpcSendMessagePort; ULONG AlpcSendMessageFlags;
+// ULONG Flags }. TpCallbackSendAlpcMessageOnCompletion (rpcrt4 uses it for the reply to an RPC request) leaves the
+// message there; the kernel sends it when the worker comes back for more work.
+static void worker_deferred_send(uint32_t def)
+{
+    uint32_t msg, port, flags;
+
+    if (!def || !in_guest(def, 16)) return;
+    msg = rd32(def); port = rd32(def + 4); flags = rd32(def + 8);
+    if (!msg) return;
+    if (K.trace) fprintf(stderr, "nt-boot: deferred ALPC send tid %#x port %#x flags %#x msg %#x\n", thr[cur].tid, port, flags, msg);
+    memset(K.cpu.mem + def, 0, 16);
+    alpc_send_wait_receive(port, flags, msg, 0, 0, 0, 0);
+}
+
 // NtWaitForWorkViaWorkerFactory(handle, packets *, capacity, packets returned *, deferred work *): a worker asks for its next packet.
 static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
 {
@@ -3674,6 +3691,7 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
 
     (void)k;
     if (fi < 0) return STATUS_INVALID_HANDLE;
+    worker_deferred_send(arg(4));
     thr[cur].fresh = 0;
     thr[cur].cap = arg(2);
     if (!ioq_count(objs[facs[fi].port].q) && facs[fi].credits) {      // a release is waiting: an empty packet
@@ -3795,6 +3813,7 @@ static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs,
         if (cap && cap < total) return 0xC0000023u;
         memcpy(mem + lenp, &total, 4);
     }
+    if (K.trace) fprintf(stderr, "nt-boot: ALPC deliver to tid %#x at %#x: type %u len %u id %u client %#x.%#x\n", thr[i].tid, buf, m->type, m->len, m->id, m->pid, m->tid);
     memset(mem + buf, 0, ALPC_HDR);
     memcpy(mem + buf, &m->len, 2);
     { uint16_t t16 = (uint16_t)total; memcpy(mem + buf + 2, &t16, 2); }
