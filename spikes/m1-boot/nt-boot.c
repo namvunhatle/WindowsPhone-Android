@@ -3698,6 +3698,43 @@ static uint32_t sys_device_io_control_file(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// NtCreateNamedPipeFile(handle *, access, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, share, disposition, options, ...): a pipe server end is
+// a virtual file under \\Device\\NamedPipe; nobody connects to it (no client program talks over a pipe here).
+static uint32_t sys_create_named_pipe_file(kernel *k)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(2), path, sizeof path);
+
+    (void)k;
+    if (st) return st;
+    fprintf(stderr, "nt-boot: NtCreateNamedPipeFile \"%s\"\n", path);
+    if (!strncasecmp(path, "\\??\\PIPE\\", 8)) {                       // the DOS device name of \\Device\\NamedPipe
+        char moved[384];
+
+        snprintf(moved, sizeof moved, "\\Device\\NamedPipe\\%s", path + 8);
+        snprintf(path, sizeof path, "%s", moved);
+    }
+    return file_open(path, 3, 0, arg(1), arg(0), arg(3));
+}
+
+// NtFsControlFile(handle, event, apc, apc context, IO_STATUS_BLOCK *, code, in, in len, out, out len). On a pipe server end
+// FSCTL_PIPE_LISTEN stays pending for good (no client comes); the other codes succeed with no data.
+static uint32_t sys_fs_control_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->fd >= 0 || strncasecmp(o->name, "\\Device\\NamedPipe", 17)) return STATUS_NOT_IMPLEMENTED;
+    if (arg(5) == 0x110008u) {                                          // FSCTL_PIPE_LISTEN
+        put_iosb(arg(4), 0x103u, 0);
+        return 0x103u;                                                  // STATUS_PENDING
+    }
+    fprintf(stderr, "nt-boot: NtFsControlFile on the pipe \"%s\": code %#x accepted\n", o->name, arg(5));
+    put_iosb(arg(4), STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
 // NtSetDefaultHardErrorPort(port): there is no hard-error server; csrss registers itself and the call is accepted.
 static uint32_t sys_set_default_hard_error_port(kernel *k)
 {
@@ -4310,6 +4347,8 @@ static const svc_impl impls[] = {
     { "NtReplyWaitReceivePort", sys_reply_wait_receive_port },
     { "NtCreatePort", sys_alpc_create_port }, // legacy LPC server port (csrsrv's SbApiPort): same object, same first two arguments
     { "NtDeviceIoControlFile", sys_device_io_control_file },
+    { "NtFsControlFile", sys_fs_control_file },
+    { "NtCreateNamedPipeFile", sys_create_named_pipe_file },
     { "NtAlpcConnectPort", sys_alpc_connect_port },
     { "NtAlpcConnectPortEx", sys_alpc_connect_port_ex },
     { "NtAlpcSendWaitReceivePort", sys_alpc_send_wait_receive_port },

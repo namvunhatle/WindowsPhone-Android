@@ -161,3 +161,7 @@ Update 2026-12-13 (win32k answers wininit checks; wininit stages run):
   its shutdown routine (`wininit.exe+0xe818`, `NtShutdownSystem`, still unimplemented) after trying `bootim.exe` (recovery UI, not present).
 - Where it stops now: `rpcrt4` (RpcServerUseProtseq for a named pipe) calls `NtCreateNamedPipeFile` (unimplemented), so RpcServerRegisterIfEx
   returns 0xe again and wininit exits; `NtQuerySystemInformation` class 0x5a is also not handled.
+- NtCreateNamedPipeFile (server end, `\??\PIPE\x` mapped to `\Device\NamedPipe\x`) and NtFsControlFile (FSCTL_PIPE_LISTEN stays pending) now exist,
+  so `RpcServerUseProtseq` works in wininit. wininit then creates `services.exe` (suspended, never resumed in the trace), calls LSA once more
+  (`LsaLookupManageSidNameMapping`, answered by the responder) and exits with 0x7f (`LastError 0x7e`, module not found).
+  `procthreadexthost.dll` is not in `\KnownDlls` or System32 (the extract does not include it); check whether that is what 0x7e is.
