@@ -298,6 +298,7 @@ static int resolve_import(void *ctx, const char *dll, const char *name, uint16_t
     process *p = ctx;
     module *m = find_module_in(p, dll);
 
+    if (!m && name) return PE_RESOLVE_KEEP;   // a DLL the guest loader maps itself (API sets, lsasrv, ...): ntdll snaps the import
     if (!m || !name) {
         fprintf(stderr, "nt-boot: unresolved import %s!%s (ordinal %u)\n", dll, name ? name : "?", ordinal);
         return 1;
@@ -2042,6 +2043,12 @@ static void fill_image_information(uint32_t at, const char *host)
 
 // NtCreateUserProcess(ProcessHandle *, ThreadHandle *, process access, thread access, process OA, thread OA,
 // process flags, thread flags, RTL_USER_PROCESS_PARAMETERS *, PS_CREATE_INFO *, PS_ATTRIBUTE_LIST *).
+// -a also.exe: just before the session smss starts wininit.exe, start this program too (lsass.exe: wininit's compositor
+// start-up asks LSA, and nothing else starts it yet). It gets the caller's process parameters and is not suspended.
+static const char *also_program;
+static int also_done;
+static const char *force_host;
+
 static uint32_t sys_create_user_process(kernel *k)
 {
     uint32_t ph = arg(0), th = arg(1), params = arg(8), ci = arg(9), al = arg(10);
@@ -2057,7 +2064,10 @@ static uint32_t sys_create_user_process(kernel *k)
 
     image[0] = 0;
     if (params && in_guest(params, 0x90)) ustr_read_mem(K.cpu.mem, params + 0x38, image, sizeof image);
-    if (!image[0] || hostfs_resolve(K.dir, image, host, sizeof host, &is_dir) != 0 || is_dir) {
+    if (force_host) {
+        snprintf(host, sizeof host, "%s", force_host);
+        snprintf(image, sizeof image, "%s", force_host);
+    } else if (!image[0] || hostfs_resolve(K.dir, image, host, sizeof host, &is_dir) != 0 || is_dir) {
         if (!attr_image_name(al, attr_name, sizeof attr_name)) {
             fprintf(stderr, "nt-boot: NtCreateUserProcess image \"%s\" not found\n", image);
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -2066,6 +2076,25 @@ static uint32_t sys_create_user_process(kernel *k)
         if (hostfs_resolve(K.dir, image, host, sizeof host, &is_dir) != 0 || is_dir) {
             fprintf(stderr, "nt-boot: NtCreateUserProcess image \"%s\" not found\n", image);
             return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+    if (also_program && !also_done && !force_host && strcasecmp(strrchr(host, '/') ? strrchr(host, '/') + 1 : host, "wininit.exe") == 0) {
+        char ah[1024];
+        int dir = 0;
+
+        char nt[512];
+
+        also_done = 1;
+        snprintf(nt, sizeof nt, "\\??\\C:\\Windows\\System32\\%s", also_program);
+        if (hostfs_resolve(K.dir, nt, ah, sizeof ah, &dir) == 0 && !dir) {
+            uint32_t r;
+
+            force_host = ah;
+            r = sys_create_user_process(k);
+            force_host = NULL;
+            fprintf(stderr, "nt-boot: -a \"%s\" started first: status %#x\n", also_program, r);
+        } else {
+            fprintf(stderr, "nt-boot: -a \"%s\" not found in the folder\n", also_program);
         }
     }
     for (pi = 1; pi < nprocs; pi++) if (!procs[pi].mem) break;             // reuse a dead process slot
@@ -2110,7 +2139,7 @@ static uint32_t sys_create_user_process(kernel *k)
     p->image_base = image_base;
 
     // The first thread starts at the image entry, as the kernel's does, with PEB as its argument.
-    if ((ti = thread_create(pi, procs[pi].mods[procs[pi].nmods - 1].entry, PEB, 0, (arg(7) & 1) != 0, -1)) < 0) {
+    if ((ti = thread_create(pi, procs[pi].mods[procs[pi].nmods - 1].entry, PEB, 0, (!force_host && (arg(7) & 1) != 0), -1)) < 0) {
         st = 0xC000009Au;
         goto fail;
     }
@@ -4193,13 +4222,14 @@ int main(int argc, char **argv)
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "-t")) K.trace = 1;
         else if (!strcmp(argv[ai], "-k")) K.keep_going = 1;
+        else if (!strcmp(argv[ai], "-a") && ai + 1 < argc) also_program = argv[++ai];
         else if (!strcmp(argv[ai], "-w") && ai + 1 < argc) K.watch = (uint32_t)strtoul(argv[++ai], NULL, 0);
         else if (!strcmp(argv[ai], "-i") && ai + 1 < argc) { K.itrace_from = strtoull(argv[++ai], NULL, 0); K.itrace_to = strtoull(strchr(argv[ai], ',') + 1, NULL, 0); }
         else if (!strcmp(argv[ai], "-n") && ai + 1 < argc) limit = strtoull(argv[++ai], NULL, 0);
-        else return die("usage: nt-boot [-t] [-k] [-w addr] [-n max_insns] dir program.exe", NULL);
+        else return die("usage: nt-boot [-t] [-k] [-a also.exe] [-w addr] [-n max_insns] dir program.exe", NULL);
         ai++;
     }
-    if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-w addr] [-n max_insns] dir program.exe", NULL);
+    if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-a also.exe] [-w addr] [-n max_insns] dir program.exe", NULL);
     K.dir = argv[ai];
 
     procs[0].mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
