@@ -66,3 +66,13 @@ Source: [spikes/m0-nt](../spikes/m0-nt). `nt-run hello-nt.exe` loads an ARM32 PE
 | Nothing Phone 3, Termux (`untrusted_app`) | prints `hello from NT`, exit 42 |
 
 On the device the binaries were built in Termux with its own clang: a static glibc `static-pie` build fails there (`Could not find a PHDR`) because Termux starts executables through the Android linker. Service numbers are the spike's own, and the real `ntdll.dll` is not run yet.
+
+## M1 `nt-boot` on the device
+
+Source: [spikes/m1-boot](../spikes/m1-boot), built in Termux with its own clang (`scripts/phone-pack.sh`, `scripts/phone-run.sh`), real firmware files supplied by the maintainer (2026-12-13).
+
+| Where | Result |
+| --- | --- |
+| Nothing Phone 3, Termux (aarch64, 8 CPUs, no memory limits) | builds with no warnings; boots `smss` → `csrss` → `wininit` and stops at the same point as on the Mac: every thread blocked, `services.exe` created but never resumed. Wall time 0.126 s (user 0.087 s). |
+
+The 2 GiB `MAP_NORESERVE` guest space per process maps fine, and the run needs no device-specific changes. The time covers start-up only (no graphics, no XAML), so it says little about speed of the shell; it is a baseline to compare later runs against.
