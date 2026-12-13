@@ -78,6 +78,7 @@ typedef struct {
     int obj;                 // process object index
     int exited;
     uint32_t exit_status;
+    uint32_t creator;        // pid of the process whose NtCreateUserProcess made this one
 } process;
 
 static process procs[MAX_PROC];
@@ -438,7 +439,7 @@ static void dump_ring(void)
 // (case-insensitive), and a handle table pointing into it. Files, sections and registry keys come later.
 
 enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_PROCESS, OB_TOKEN, OB_OTHER };
-#define MAX_OBJECTS 512
+#define MAX_OBJECTS 4096   // objects are never freed (a closed handle keeps its object): wininit + services used up 512
 #define MAX_HANDLES 1024
 #define HANDLE_BASE 0x100u
 
@@ -1172,6 +1173,25 @@ static uint32_t sys_query_key(kernel *k)
         p32(buf + 36, info.max_value_name); p32(buf + 40, info.max_value_data);
         return reg_return(buf, 44, 44, arg(2), arg(3), arg(4));
     }
+    if (cls == 4) { // KeyCachedInformation: LastWriteTime, TitleIndex, SubKeys, MaxNameLen, Values, MaxValueNameLen, MaxValueDataLen, NameLength
+        uint8_t buf[36] = {0};
+        hive_key_info info = {0};
+
+        if (o->aux && reg_hive_ready(o->hv)) hive_key_info_get(&hives[o->hv], o->aux, &info);
+        info.subkeys += key_overlay_children(o);
+        for (int i = 0; i < o->nov; i++) {
+            uint32_t nl = (uint32_t)strlen(o->ov[i].name) * 2;
+
+            info.values += !(o->aux && reg_hive_ready(o->hv) && hive_find_value(&hives[o->hv], o->aux, o->ov[i].name, &(hive_value){0}) == 0);
+            if (nl > info.max_value_name) info.max_value_name = nl;
+            if (o->ov[i].len > info.max_value_data) info.max_value_data = o->ov[i].len;
+        }
+        p32(buf, (uint32_t)info.last_write); p32(buf + 4, (uint32_t)(info.last_write >> 32));
+        p32(buf + 12, info.subkeys); p32(buf + 16, info.max_subkey_name); p32(buf + 20, info.values);
+        p32(buf + 24, info.max_value_name); p32(buf + 28, info.max_value_data);
+        p32(buf + 32, (uint32_t)strlen(o->name) * 2);
+        return reg_return(buf, 36, 36, arg(2), arg(3), arg(4));
+    }
     if (cls == 3) { // KeyNameInformation: NameLength, Name
         uint8_t buf[800] = {0};
         uint32_t nlen = (uint32_t)strlen(o->name) * 2;
@@ -1248,6 +1268,7 @@ static int is_virtual_device_path(const char *path)
 
     static const char condrv[] = "\\Device\\ConDrv";
 
+    if (!strcasecmp(path, "\\Device\\CNG")) return 1; // kernel crypto driver: bcryptprimitives opens it in DllMain
     return !strncasecmp(path, pipe, sizeof pipe - 1) || !strncasecmp(path, slot, sizeof slot - 1) ||
            !strncasecmp(path, condrv, sizeof condrv - 1); // console driver: a handle with no behind it (conkbd opens \Device\ConDrv\Broker)
 }
@@ -1281,7 +1302,7 @@ static uint32_t file_open(const char *path, uint32_t disposition, uint32_t optio
         }
         o = ob_find(trimmed);
         if (o >= 0 && disposition == 2) return 0xC0000035u;                       // STATUS_OBJECT_NAME_COLLISION
-        if (o < 0 && (disposition == 1 || disposition == 4) && strncasecmp(trimmed, "\\Device\\ConDrv", 14)) {
+        if (o < 0 && (disposition == 1 || disposition == 4) && strncasecmp(trimmed, "\\Device\\ConDrv", 14) && strcasecmp(trimmed, "\\Device\\CNG")) {
             if (strcasecmp(trimmed, "\\Device\\NamedPipe") && strcasecmp(trimmed, "\\Device\\Mailslot")) return STATUS_OBJECT_NAME_NOT_FOUND;
         }
         if (o < 0) { fprintf(stderr, "nt-boot: file \"%s\" (virtual)\n", trimmed); o = ob_add(OB_FILE, trimmed, NULL); }
@@ -2111,6 +2132,7 @@ static uint32_t sys_create_user_process(kernel *k)
     }
     p = &procs[pi];
     memset(p, 0, sizeof *p);
+    p->creator = procs[curproc].pid;
     shm_forget(pi);                     // views of a previous occupant of this slot no longer exist
     p->mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p->mem == MAP_FAILED) { p->mem = NULL; return 0xC0000017u; }
@@ -2333,6 +2355,60 @@ static uint32_t sys_allocate_luid(kernel *k)
 
 // NtQueryWnfStateData(state name *, type id *, explicit scope, change stamp *, buffer, buffer size *): nothing publishes a WNF state
 // here, so every state reads as never updated: change stamp 0, no data.
+// NtDuplicateToken(token, access, OBJECT_ATTRIBUTES *, effective only, type, new token *): there is one token (SYSTEM); a copy is the same object.
+static uint32_t sys_duplicate_token(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_TOKEN) return STATUS_INVALID_HANDLE;
+    if (!in_guest(arg(5), 4)) return STATUS_ACCESS_VIOLATION;
+    return put_handle(arg(5), (int)(o - objs));
+}
+
+// NtQuerySecurityAttributesToken(token, names *, count, buffer, length, return length *): the token has no security attributes
+// (TOKEN_SECURITY_ATTRIBUTES_INFORMATION: Version 1, Reserved 0, AttributeCount 0).
+static uint32_t sys_query_security_attributes_token(kernel *k)
+{
+    uint32_t buf = arg(3), len = arg(4), ret = arg(5), n = len < 12 ? len : 12;
+
+    (void)k;
+    if (ret && in_guest(ret, 4)) wr32(ret, 12);
+    if (len < 12) return 0xC0000023u;                       // STATUS_BUFFER_TOO_SMALL
+    if (!in_guest(buf, n)) return STATUS_ACCESS_VIOLATION;
+    memset(K.cpu.mem + buf, 0, n);
+    wr16(buf, 1);
+    return STATUS_SUCCESS;
+}
+
+// NtQueryWnfStateNameInformation(state name *, class, scope *, buffer, length): class 1 (does the name exist) answers TRUE.
+static uint32_t sys_query_wnf_state_name_information(kernel *k)
+{
+    (void)k;
+    if (arg(1) != 1) { fprintf(stderr, "nt-boot: NtQueryWnfStateNameInformation class %u not handled\n", arg(1)); return STATUS_INVALID_INFO_CLASS; }
+    if (arg(4) < 4 || !in_guest(arg(3), 4)) return 0xC0000004u;
+    wr32(arg(3), 1);
+    return STATUS_SUCCESS;
+}
+
+// NtPrivilegeCheck(token, PRIVILEGE_SET *, BOOLEAN *result): the token (SYSTEM) holds every privilege.
+static uint32_t sys_privilege_check(kernel *k)
+{
+    (void)k;
+    if (!in_guest(arg(2), 1)) return STATUS_ACCESS_VIOLATION;
+    K.cpu.mem[arg(2)] = 1;
+    return STATUS_SUCCESS;
+}
+
+// NtShutdownSystem(action): wininit/services ask for it when start-up fails: the run ends here.
+static uint32_t sys_shutdown_system(kernel *k)
+{
+    (void)k;
+    fprintf(stderr, "nt-boot: NtShutdownSystem(action %u): the guest shuts the system down; ending the run\n", arg(0));
+    K.full_status = 0; K.status = 0; K.exited = 1;
+    return SVC_BLOCKED;
+}
+
 static uint32_t sys_query_wnf_state_data(kernel *k)
 {
     (void)k;
@@ -2517,6 +2593,20 @@ static uint32_t sys_query_information_process(kernel *k)
         if (ret) wr32(ret, 4);
         return STATUS_SUCCESS;
     }
+    if (cls == 49) { // ProcessConsoleHostProcess: basesrv requires it to be the creating process (its pid, low bits clear) when it registers the new process
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, procs[pi].creator & ~3u);
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 23 || cls == 28 || cls == 64) { // DeviceMap, priority boost, console host process, protection: all "none" (zeroed)
+        uint32_t want = cls == 23 ? 36 : 4, n = len < want ? len : want;
+
+        if (!in_guest(buf, n)) return STATUS_ACCESS_VIOLATION;
+        memset(K.cpu.mem + buf, 0, n);
+        if (ret && in_guest(ret, 4)) wr32(ret, want);
+        return len < want ? 0xC0000004u : STATUS_SUCCESS;
+    }
     fprintf(stderr, "nt-boot: NtQueryInformationProcess class %u not handled\n", cls);
     return STATUS_INVALID_INFO_CLASS;
 }
@@ -2605,6 +2695,13 @@ static uint32_t sys_query_system_information(kernel *k)
         need = 12;
         if (len >= need && in_guest(buf, need)) memset(K.cpu.mem + buf, 0, need);
         break;
+    case 0x5a: case 0x8a: // code integrity / policy information (0x5a, 0x8a): nothing enabled, all zero
+        need = len < 8240 ? len : 8240;
+        if (len < 8 && cls == 0x5a) { need = 8; break; }
+        if (need && in_guest(buf, need)) memset(K.cpu.mem + buf, 0, need);
+        if (cls == 0x5a && need >= 8) wr32(buf, 8);       // SYSTEM_CODEINTEGRITY_INFORMATION.Length
+        if (ret && in_guest(ret, 4)) wr32(ret, cls == 0x5a ? 8 : need);
+        return STATUS_SUCCESS;
     case 0x32: // SystemRangeStart
         need = 4;
         if (len >= need && in_guest(buf, need)) wr32(buf, 0x80000000u);
@@ -3165,6 +3262,51 @@ static uint32_t sys_create_thread_ex(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// NtWriteVirtualMemory / NtReadVirtualMemory(process, base, buffer, size, bytes *): copy between this process and another one.
+static uint32_t vm_copy(int write)
+{
+    int pi = process_of_handle(arg(0));
+    uint32_t base = arg(1), buf = arg(2), n = arg(3);
+
+    if (pi < 0) return STATUS_INVALID_HANDLE;
+    if (!procs[pi].mem || !in_guest(base, n) || !in_guest(buf, n)) return 0xC0000005u;
+    if (write) memmove(procs[pi].mem + base, K.cpu.mem + buf, n);
+    else memmove(K.cpu.mem + buf, procs[pi].mem + base, n);
+    if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), n);
+    return STATUS_SUCCESS;
+}
+static uint32_t sys_write_virtual_memory(kernel *k) { (void)k; return vm_copy(1); }
+static uint32_t sys_read_virtual_memory(kernel *k) { (void)k; return vm_copy(0); }
+
+// NtOpenProcess(handle *, access, OBJECT_ATTRIBUTES *, CLIENT_ID *): csrss opens the process a client just created.
+static uint32_t sys_open_process(kernel *k)
+{
+    uint32_t cid = arg(3), pid, tid;
+
+    (void)k;
+    if (!in_guest(cid, 8)) return STATUS_ACCESS_VIOLATION;
+    pid = rd32(cid); tid = rd32(cid + 4);
+    if (!pid && tid) {                               // only a thread id: its process
+        for (int i = 0; i < MAX_THREADS; i++)
+            if (thr[i].state != TS_FREE && thr[i].tid == tid) pid = procs[thr[i].proc].pid;
+    }
+    for (int pi = 0; pi < nprocs; pi++)
+        if (procs[pi].pid == pid && procs[pi].obj >= 0) return put_handle(arg(0), procs[pi].obj);
+    return 0xC000000Bu;                              // STATUS_INVALID_CID
+}
+
+// NtOpenThread(handle *, access, OBJECT_ATTRIBUTES *, CLIENT_ID *)
+static uint32_t sys_open_thread(kernel *k)
+{
+    uint32_t cid = arg(3);
+
+    (void)k;
+    if (!in_guest(cid, 8)) return STATUS_ACCESS_VIOLATION;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state != TS_FREE && thr[i].tid == rd32(cid + 4)) return put_handle(arg(0), thread_object_of(i));
+    return 0xC000000Bu;
+}
+
 // NtResumeThread(handle, previous suspend count *)
 static uint32_t sys_resume_thread(kernel *k)
 {
@@ -3693,6 +3835,15 @@ static uint32_t sys_device_io_control_file(kernel *k)
 
     (void)k;
     if (!o) return STATUS_INVALID_HANDLE;
+    if (o->fd < 0 && !strcasecmp(o->name, "\\Device\\CNG")) { // CNG: answer every code with random bytes (the contract of each code is not decoded)
+        uint32_t out = arg(8), olen = arg(9);
+
+        fprintf(stderr, "nt-boot: \\Device\\CNG ioctl %#x (in %u, out %u bytes) answered with random data\n", arg(5), arg(7), olen);
+        if (olen && in_guest(out, olen))
+            for (uint32_t i = 0; i < olen; i++) K.cpu.mem[out + i] = (uint8_t)random();
+        put_iosb(arg(4), STATUS_SUCCESS, olen);
+        return STATUS_SUCCESS;
+    }
     if (o->fd >= 0 || strncasecmp(o->name, "\\Device\\ConDrv", 14)) return STATUS_NOT_IMPLEMENTED;
     put_iosb(arg(4), STATUS_SUCCESS, 0);
     return STATUS_SUCCESS;
@@ -4361,6 +4512,11 @@ static const svc_impl impls[] = {
     { "NtSetTimer2", sys_set_timer2 },
     { "NtAllocateLocallyUniqueId", sys_allocate_luid },
     { "NtQueryWnfStateData", sys_query_wnf_state_data },
+    { "NtDuplicateToken", sys_duplicate_token },
+    { "NtQuerySecurityAttributesToken", sys_query_security_attributes_token },
+    { "NtQueryWnfStateNameInformation", sys_query_wnf_state_name_information },
+    { "NtShutdownSystem", sys_shutdown_system },
+    { "NtPrivilegeCheck", sys_privilege_check },
     { "NtSubscribeWnfStateChange", sys_ok },            // subscriptions are accepted and never fire
     { "NtUnsubscribeWnfStateChange", sys_ok },
     { "NtSetWnfProcessNotificationEvent", sys_ok },     // WNF notifications never come: nothing publishes states
@@ -4390,6 +4546,10 @@ static const svc_impl impls[] = {
     { "NtSetSystemInformation", sys_ok },
     { "NtCreateThreadEx", sys_create_thread_ex },
     { "NtResumeThread", sys_resume_thread },
+    { "NtOpenProcess", sys_open_process },
+    { "NtWriteVirtualMemory", sys_write_virtual_memory },
+    { "NtReadVirtualMemory", sys_read_virtual_memory },
+    { "NtOpenThread", sys_open_thread },
     { "NtTerminateThread", sys_terminate_thread },
     { "NtQueryInformationThread", sys_query_information_thread },
     { "NtQueryInformationToken", sys_query_information_token },
