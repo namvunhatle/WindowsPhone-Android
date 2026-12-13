@@ -777,9 +777,9 @@ static uint32_t sys_close(kernel *k)
 // \Registry\Machine\Software. Keys created by the program live in the object table with no hive behind them (empty);
 // writes are accepted and dropped.
 
-enum { HV_SYSTEM, HV_SOFTWARE, HV_COUNT };
-static const char *const hive_file[HV_COUNT] = { "SYSTEM", "SOFTWARE" };
-static const char *const hive_mount[HV_COUNT] = { "\\Registry\\Machine\\System", "\\Registry\\Machine\\Software" };
+enum { HV_SYSTEM, HV_SOFTWARE, HV_SAM, HV_SECURITY, HV_COUNT };
+static const char *const hive_file[HV_COUNT] = { "SYSTEM", "SOFTWARE", "SAM", "SECURITY" };
+static const char *const hive_mount[HV_COUNT] = { "\\Registry\\Machine\\System", "\\Registry\\Machine\\Software", "\\Registry\\Machine\\SAM", "\\Registry\\Machine\\Security" };
 static hive hives[HV_COUNT];
 static int hive_state[HV_COUNT]; // 0 not tried, 1 loaded, -1 missing
 
@@ -1268,7 +1268,7 @@ static int is_virtual_device_path(const char *path)
 
     static const char condrv[] = "\\Device\\ConDrv";
 
-    if (!strcasecmp(path, "\\Device\\CNG")) return 1; // kernel crypto driver: bcryptprimitives opens it in DllMain
+    if (!strcasecmp(path, "\\Device\\CNG") || !strcasecmp(path, "\\Device\\KsecDD")) return 1; // kernel crypto driver: bcryptprimitives opens it in DllMain
     return !strncasecmp(path, pipe, sizeof pipe - 1) || !strncasecmp(path, slot, sizeof slot - 1) ||
            !strncasecmp(path, condrv, sizeof condrv - 1); // console driver: a handle with no behind it (conkbd opens \Device\ConDrv\Broker)
 }
@@ -1302,7 +1302,7 @@ static uint32_t file_open(const char *path, uint32_t disposition, uint32_t optio
         }
         o = ob_find(trimmed);
         if (o >= 0 && disposition == 2) return 0xC0000035u;                       // STATUS_OBJECT_NAME_COLLISION
-        if (o < 0 && (disposition == 1 || disposition == 4) && strncasecmp(trimmed, "\\Device\\ConDrv", 14) && strcasecmp(trimmed, "\\Device\\CNG")) {
+        if (o < 0 && (disposition == 1 || disposition == 4) && strncasecmp(trimmed, "\\Device\\ConDrv", 14) && strcasecmp(trimmed, "\\Device\\CNG") && strcasecmp(trimmed, "\\Device\\KsecDD")) {
             if (strcasecmp(trimmed, "\\Device\\NamedPipe") && strcasecmp(trimmed, "\\Device\\Mailslot")) return STATUS_OBJECT_NAME_NOT_FOUND;
         }
         if (o < 0) { fprintf(stderr, "nt-boot: file \"%s\" (virtual)\n", trimmed); o = ob_add(OB_FILE, trimmed, NULL); }
@@ -2400,6 +2400,47 @@ static uint32_t sys_privilege_check(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// NtNotifyChangeKey(key, event, apc, apc context, IO_STATUS_BLOCK *, filter, subtree, buffer, length, asynchronous): the registry
+// never changes under the program, so the notification stays pending for ever.
+static uint32_t sys_notify_change_key(kernel *k)
+{
+    (void)k;
+    if (!ob_from_handle(arg(0))) return STATUS_INVALID_HANDLE;
+    return 0x103u;                                           // STATUS_PENDING
+}
+
+// NtMapCMFModule(...): the compatibility "CMF" module map (time zone name lookup): there is none.
+static uint32_t sys_map_cmf_module(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
+
+// NtAccessCheck(SD, token, desired, generic mapping, privilege set *, privilege set length *, granted access *, access status *):
+// everything is granted: the caller is SYSTEM and no descriptor here is restrictive.
+static uint32_t sys_access_check(kernel *k)
+{
+    uint32_t want = arg(2), granted = arg(6), status = arg(7);
+
+    (void)k;
+    if (!in_guest(granted, 4) || !in_guest(status, 4)) return STATUS_ACCESS_VIOLATION;
+    wr32(granted, (want & 0x02000000u) ? 0x001f01ffu : want);       // MAXIMUM_ALLOWED: full access
+    wr32(status, 0);
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0);
+    return STATUS_SUCCESS;
+}
+
+// NtAlpcQueryInformationMessage(port, message, class, buffer, length, return length *): class 1 (token modified id, a LUID) and 2
+// (direct status) are zero; the sender's SID (class 0) is not provided.
+static uint32_t sys_alpc_query_information_message(kernel *k)
+{
+    uint32_t cls = arg(2), buf = arg(3), len = arg(4), need = cls == 1 ? 8 : 4;
+
+    (void)k;
+    if (cls != 1 && cls != 2) { fprintf(stderr, "nt-boot: NtAlpcQueryInformationMessage class %u not handled\n", cls); return STATUS_INVALID_INFO_CLASS; }
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), need);
+    if (len < need) return 0xC0000004u;
+    if (!in_guest(buf, need)) return STATUS_ACCESS_VIOLATION;
+    memset(K.cpu.mem + buf, 0, need);
+    return STATUS_SUCCESS;
+}
+
 // NtShutdownSystem(action): wininit/services ask for it when start-up fails: the run ends here.
 static uint32_t sys_shutdown_system(kernel *k)
 {
@@ -2591,6 +2632,16 @@ static uint32_t sys_query_information_process(kernel *k)
         if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
         wr32(buf, cls == 26 ? 0 : cls == 34 ? 0x22 : 0x5a17c0de);
         if (ret) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 37) { // ProcessImageInformation: SECTION_IMAGE_INFORMATION of the main image
+        char host[1024] = "";
+
+        if (len < 0x30 || !in_guest(buf, 0x30)) return 0xC0000004u;
+        for (int m = 0; m < procs[pi].nmods; m++)
+            if (procs[pi].mods[m].base == procs[pi].image_base) snprintf(host, sizeof host, "%s/%s", K.dir, procs[pi].mods[m].name);
+        fill_image_information(buf, host);
+        if (ret && in_guest(ret, 4)) wr32(ret, 0x30);
         return STATUS_SUCCESS;
     }
     if (cls == 49) { // ProcessConsoleHostProcess: basesrv requires it to be the creating process (its pid, low bits clear) when it registers the new process
@@ -3835,7 +3886,7 @@ static uint32_t sys_device_io_control_file(kernel *k)
 
     (void)k;
     if (!o) return STATUS_INVALID_HANDLE;
-    if (o->fd < 0 && !strcasecmp(o->name, "\\Device\\CNG")) { // CNG: answer every code with random bytes (the contract of each code is not decoded)
+    if (o->fd < 0 && (!strcasecmp(o->name, "\\Device\\CNG") || !strcasecmp(o->name, "\\Device\\KsecDD"))) { // CNG: answer every code with random bytes (the contract of each code is not decoded)
         uint32_t out = arg(8), olen = arg(9);
 
         fprintf(stderr, "nt-boot: \\Device\\CNG ioctl %#x (in %u, out %u bytes) answered with random data\n", arg(5), arg(7), olen);
@@ -4021,6 +4072,23 @@ static int rpc_respond(const amsg *m, amsg *r)
     return 0;
 }
 
+// The Security Reference Monitor port (\\SeRmCommandPort): lsass sends its commands (RmComponentTestCommand and the like) and waits
+// for the answer. The message layout is not decoded: log it and answer with the same bytes and status 0 in the first dword after the
+// PORT_MESSAGE header's own fields (data offset 0).
+static int srm_respond(const amsg *m, amsg *r)
+{
+    char line[1024], *q = line;
+
+    for (unsigned i = 0; i < m->len && i < 120; i++) q += snprintf(q, 4, " %02x", m->data[i]);
+    fprintf(stderr, "nt-boot: SRM request (%u bytes):%s\n", m->len, line);
+    memset(r, 0, sizeof *r);
+    r->type = ALPC_REPLY;
+    r->id = m->id;
+    r->len = m->len;
+    memcpy(r->data, m->data, m->len);
+    return 0;
+}
+
 static uint32_t alpc_connect_impl(uint32_t name)
 {
     uint32_t ph = arg(0), msg = arg(6), st;
@@ -4193,6 +4261,32 @@ static uint32_t sys_connect_port(kernel *k)
     ustr_read(name, path, sizeof path);
     server = ob_find(path);
     fprintf(stderr, "nt-boot: NtConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
+    if (server < 0 && strcasecmp(path, "\\SeRmCommandPort") == 0) {
+        // The Security Reference Monitor lives in the kernel: accept lsass' connection at once and answer its commands in srm_respond().
+        int sp;
+
+        if ((c = ob_add(OB_PORT, "", NULL)) < 0 || (sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+        alpc_new(c, 3);
+        alpc_new(sp, 2);
+        ap[c].peer = sp;
+        ap[sp].peer = c;
+        ap[c].responder = 2;
+        if ((st = put_handle(ph, c))) return st;
+        if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0x100);       // lsass compares it with 0x100 (lsass.exe+0x4724)
+        if (K.trace) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    caller chain: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 8 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
+        fprintf(stderr, "nt-boot: NtConnectPort \"%s\": SRM played by the kernel, connection accepted\n", path);
+        return STATUS_SUCCESS;
+    }
     if (server < 0 || ap[server].kind != 1) return STATUS_OBJECT_NAME_NOT_FOUND;
     if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
     alpc_new(c, 3);
@@ -4242,6 +4336,28 @@ static uint32_t sys_connect_port(kernel *k)
     t->out[0] = 0; t->out[1] = 0; t->out[2] = arg(4);                    // out[2]: the REMOTE_PORT_VIEW the accept fills in
     alpc_post(server, &m);
     return SVC_BLOCKED;
+}
+
+// NtListenPort(port, connection request message *): lsass listens on \\SeLsaCommandPort for the Security Reference Monitor, which
+// connects to it from the kernel. The SRM is played by nt-boot, so a connection request (no data) is handed over at once.
+static uint32_t sys_listen_port(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    int c;
+    amsg m;
+
+    (void)k;
+    if (!o || o->type != OB_PORT || ap[o - objs].kind != 1) return STATUS_INVALID_HANDLE;
+    if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+    alpc_new(c, 3);
+    ap[c].parent = (int)(o - objs);
+    memset(&m, 0, sizeof m);
+    m.type = ALPC_CONNECTION_REQUEST;
+    m.id = ++alpc_msgid;
+    m.from = c;
+    alpc_pend_add(m.id, c);
+    fprintf(stderr, "nt-boot: NtListenPort \"%s\": the SRM connects (request %u)\n", o->name, m.id);
+    return alpc_deliver(cur, arg(1), 0, 0, &m);
 }
 
 // NtAcceptConnectPort(handle *, port context, connection request, accept, server view, client view)
@@ -4308,7 +4424,7 @@ static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t
             if (ap[po].responder) {                                      // the kernel plays the server: answer at once
                 amsg r;
 
-                if (rpc_respond(&m, &r) == 0 && recv) {
+                if ((ap[po].responder == 2 ? srm_respond(&m, &r) : rpc_respond(&m, &r)) == 0 && recv) {
                     uint32_t st = alpc_deliver(cur, recv, lenp, attrs, &r);
 
                     return st ? st : STATUS_SUCCESS;
@@ -4489,6 +4605,7 @@ static const svc_impl impls[] = {
     { "NtQuerySystemTime", sys_query_system_time },
     { "NtQueryDebugFilterState", sys_query_debug_filter_state },
     { "NtConnectPort", sys_connect_port },
+    { "NtListenPort", sys_listen_port },
     { "NtAcceptConnectPort", sys_accept_connect_port },
     { "NtCompleteConnectPort", sys_complete_connect_port },
     { "NtRequestWaitReplyPort", sys_request_wait_reply_port },
@@ -4516,6 +4633,10 @@ static const svc_impl impls[] = {
     { "NtQuerySecurityAttributesToken", sys_query_security_attributes_token },
     { "NtQueryWnfStateNameInformation", sys_query_wnf_state_name_information },
     { "NtShutdownSystem", sys_shutdown_system },
+    { "NtAccessCheck", sys_access_check },
+    { "NtAlpcQueryInformationMessage", sys_alpc_query_information_message },
+    { "NtNotifyChangeKey", sys_notify_change_key },
+    { "NtMapCMFModule", sys_map_cmf_module },
     { "NtPrivilegeCheck", sys_privilege_check },
     { "NtSubscribeWnfStateChange", sys_ok },            // subscriptions are accepted and never fire
     { "NtUnsubscribeWnfStateChange", sys_ok },

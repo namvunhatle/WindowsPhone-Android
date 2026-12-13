@@ -28,10 +28,12 @@ DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", 
         "services.exe", "lsass.exe",                 # wininit starts them; it talks to LSA over RPC first
         "procthreadexthost.dll",                     # wininit/kernelbase delay-load it (\\KnownDlls\\procthreadexthost.dll not found in the phone log; not a static import, so --deps misses it)
         "combase.dll", "coml2.dll", "kernel.appcore.dll", "ntmarta.dll",  # procthreadexthost loads them through API sets (api-ms-win-core-com, ...), which --deps does not follow
+        "lsasrv.dll", "samsrv.dll", "samlib.dll", "efslsaext.dll", "msv1_0.dll", "SspiSrv.dll",  # lsass.exe loads them (LSA server, SAM server, EFS extension, the NTLM package, the SSPI server); --deps follows their imports
         "apisetschema.dll",                          # the API set schema ntdll resolves api-ms-win-* imports with
         "locale.nls",                                # locale data the kernel maps for NtInitializeNlsFiles
         "c_1252.nls", "c_437.nls", "l_intl.nls",  # the NLS tables ntdll expects the kernel to map (code pages and casing)
         "config/SYSTEM",                           # the SYSTEM registry hive, read by smss (goes to <dir>/config/)
+        "config/SAM", "config/SECURITY",           # the hives lsasrv/samsrv open (HKLM\\SAM, HKLM\\SECURITY)
         "config/SOFTWARE"]                         # the SOFTWARE hive, read by the session subsystem DLLs
 
 
