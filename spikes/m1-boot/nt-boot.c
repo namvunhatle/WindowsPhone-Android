@@ -3639,7 +3639,20 @@ static uint32_t alpc_connect_impl(uint32_t name)
     server = ob_find(path);
     fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
     alpc_dump("connect", msg, arg(4));
-    if (server < 0 || ap[server].kind != 1) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (server < 0 || ap[server].kind != 1) {
+        if (K.trace) {                                   // who asked: the r11 frame chain (push {r11, lr}; mov r11, sp)
+            uint32_t fp = K.cpu.r[11];
+            char b[160];
+
+            fprintf(stderr, "    caller chain: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 40 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
     if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
     alpc_new(c, 3);
     if ((st = put_handle(ph, c))) return st;
