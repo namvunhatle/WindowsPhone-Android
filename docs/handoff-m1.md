@@ -152,3 +152,12 @@ Update 2026-12-13 (the LSA RPC call goes through; wininit runs on):
   with `(2, 0, ptr, -1)` from `minuser.dll+0x1a4cd`) and `minuser.dll+0x2c019` calls `RaiseFailFastException` (hard error 0xd0000602). The
   stubbed win32k service whose answer it checks is not known yet; `NtQueryWnfStateNameInformation` is also still unimplemented
   (`kernelbase.dll+0x11638b`).
+
+Update 2026-12-13 (win32k answers wininit checks; wininit stages run):
+- The win32k stub (services 0x1000-0x1fff, all 0 before) now answers TRUE (1) for the services whose result the user-mode DLLs check:
+  0x114f (minuser's initialization, `(2, 0)`), 0x1102 (GDI32 `GdiDllInitialize` fails on 0) and 0x1006 (`RegisterLogonProcess`, which wininit
+  needs: it quits on FALSE). The `minuser.dll+0x2c019` fail-fast was minuser's DllMain failing because of the first two.
+- wininit then runs its stage sequence (`0x11d24` reports the stage; the long stretches are registry and language enumeration) and ends in
+  its shutdown routine (`wininit.exe+0xe818`, `NtShutdownSystem`, still unimplemented) after trying `bootim.exe` (recovery UI, not present).
+- Where it stops now: `rpcrt4` (RpcServerUseProtseq for a named pipe) calls `NtCreateNamedPipeFile` (unimplemented), so RpcServerRegisterIfEx
+  returns 0xe again and wininit exits; `NtQuerySystemInformation` class 0x5a is also not handled.

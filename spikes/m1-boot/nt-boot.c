@@ -4443,14 +4443,19 @@ static int do_syscall(void)
 
         if (!(seen[idx / 8] & (1u << (idx % 8)))) {
             seen[idx / 8] |= (uint8_t)(1u << (idx % 8));
-            fprintf(stderr, "nt-boot: win32k stub service %#x (%#x %#x %#x %#x) caller %s -> 0\n", num, a[0], a[1], a[2], a[3],
+            fprintf(stderr, "nt-boot: win32k stub service %#x (%#x %#x %#x %#x) caller %s\n", num, a[0], a[1], a[2], a[3],
                     symbolize(K.cpu.r[14], caller, sizeof caller));
         }
         K.ring[slot].num = num;
         memcpy(K.ring[slot].a, a, sizeof K.ring[slot].a);
-        K.ring[slot].result = 0;
+        // Services whose result the user-mode DLLs check must return TRUE: 0x114f (minuser's initialization, called as (2, 0)) and
+        // 0x1102 (GDI32's initialization: GdiDllInitialize fails when it returns 0).
+        // 0x1006 is RegisterLogonProcess(pid, secure), whose caller (wininit) quits when it returns FALSE.
+        uint32_t res = (num == 0x114f || num == 0x1102 || num == 0x1006) ? 1 : 0;
+
+        K.ring[slot].result = res;
         K.ring[slot].lr = K.cpu.r[14];
-        K.cpu.r[0] = 0;
+        K.cpu.r[0] = res;
         return 0;
     }
     if (K.keep_going) {
