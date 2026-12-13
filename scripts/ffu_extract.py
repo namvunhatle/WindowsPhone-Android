@@ -22,6 +22,7 @@ import sys
 DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", "cmd.exe",
         "csrsrv.dll",                                # csrss.exe imports it
         "basesrv.dll", "winsrv.dll", "conkbd.dll",  # the subsystem DLLs smss loads to start a session
+        "wininit.exe",                               # the session manager's initial command (it searches System32 for it)
         "apisetschema.dll",                          # the API set schema ntdll resolves api-ms-win-* imports with
         "locale.nls",                                # locale data the kernel maps for NtInitializeNlsFiles
         "c_1252.nls", "c_437.nls", "l_intl.nls",  # the NLS tables ntdll expects the kernel to map (code pages and casing)

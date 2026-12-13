@@ -3453,31 +3453,29 @@ static uint32_t sys_alpc_connect_port(kernel *k)
 
 // NtAlpcAcceptConnectPort(handle *, connection port, flags, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, context,
 // PORT_MESSAGE *connection request (also the reply), message attrs, accept).
-static uint32_t sys_alpc_accept_connect_port(kernel *k)
+static uint32_t alpc_accept(object *cp, uint32_t outh, uint32_t pctx, uint32_t reqmsg, int accept)
 {
-    object *cp = ob_from_handle(arg(1));
-    uint32_t reqmsg = arg(6), st;
+    uint32_t st;
     int client = -1, sp, ci = -1;
     uint32_t id = reqmsg && in_guest(reqmsg, ALPC_HDR) ? rd32(reqmsg + 0x10) : 0;
 
-    (void)k;
     if (!cp || cp->type != OB_PORT || ap[cp - objs].kind != 1) return STATUS_INVALID_HANDLE;
     for (unsigned i = 0; i < 32; i++) if (id && alpc_pend[i].id == id) { client = alpc_pend[i].client; alpc_pend[i].id = 0; break; }
     if (client < 0) return 0xC000000Du;                                  // STATUS_INVALID_PARAMETER
     for (int i = 0; i < MAX_THREADS; i++)
         if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_CONNECT && thr[i].port == client) { ci = i; break; }
-    if (arg(8) & 0xff) {
+    if (accept) {
         amsg reply;
 
         if ((sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
         alpc_new(sp, 2);
         ap[sp].peer = client;
         ap[sp].parent = (int)(cp - objs);
-        ap[sp].ctx = arg(5);                                             // PortContext, handed back with every request
+        ap[sp].ctx = pctx;                                             // PortContext, handed back with every request
         ap[client].peer = sp;
         ap[sp].comp = ap[cp - objs].comp;                                // communication ports report to the same completion port
         ap[sp].key = ap[cp - objs].key;
-        if ((st = put_handle(arg(0), sp))) return st;
+        if ((st = put_handle(outh, sp))) return st;
         fprintf(stderr, "nt-boot: ALPC accepted connection %u: server port %d, client port %d\n", id, sp, client);
         if (ci >= 0) {
             alpc_read(reqmsg, &reply);
@@ -3491,6 +3489,78 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
     }
     return STATUS_SUCCESS;
 }
+
+static uint32_t sys_alpc_accept_connect_port(kernel *k)
+{
+    (void)k;
+    return alpc_accept(ob_from_handle(arg(1)), arg(0), arg(5), arg(6), (int)(arg(8) & 0xff));
+}
+
+static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout);
+
+// -- legacy LPC (NtConnectPort and friends) on the same queues. The connect information is raw bytes (no PORT_MESSAGE
+// header), carried as the data of the connection request. The connection port is not an argument of the accept: the
+// client port remembers it in `parent`. The accept already wakes the client, so NtCompleteConnectPort does nothing.
+
+// NtConnectPort(handle *, name, security QoS, client view, server view, max message length *, connect info, info length *)
+static uint32_t sys_connect_port(kernel *k)
+{
+    uint32_t ph = arg(0), name = arg(1), info = arg(6), lenp = arg(7), st;
+    char path[192];
+    int server, c;
+    amsg m;
+    thread *t = &thr[cur];
+
+    (void)k;
+    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
+    ustr_read(name, path, sizeof path);
+    server = ob_find(path);
+    fprintf(stderr, "nt-boot: NtConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
+    if (server < 0 || ap[server].kind != 1) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+    alpc_new(c, 3);
+    ap[c].parent = server;
+    if ((st = put_handle(ph, c))) return st;
+    memset(&m, 0, sizeof m);
+    m.pid = procs[curproc].pid;
+    m.tid = rd32(K.cpu.tpidrurw + 0x24);
+    if (info && lenp && in_guest(lenp, 4)) {
+        uint32_t n = rd32(lenp);
+
+        if (n > ALPC_DATA) n = ALPC_DATA;
+        if (n && in_guest(info, n)) { memcpy(m.data, K.cpu.mem + info, n); m.len = (uint16_t)n; }
+    }
+    m.type = ALPC_CONNECTION_REQUEST;
+    m.id = ++alpc_msgid;
+    m.from = c;
+    alpc_pend_add(m.id, c);
+    t->deadline = NT_FOREVER;
+    t->state = TS_BLOCKED;
+    t->wait = WK_CONNECT;
+    t->port = c;
+    t->out[0] = 0; t->out[1] = 0; t->out[2] = 0;
+    alpc_post(server, &m);
+    return SVC_BLOCKED;
+}
+
+// NtAcceptConnectPort(handle *, port context, connection request, accept, server view, client view)
+static uint32_t sys_accept_connect_port(kernel *k)
+{
+    uint32_t req = arg(2), id = req && in_guest(req, ALPC_HDR) ? rd32(req + 0x10) : 0;
+    int cp = -1;
+
+    (void)k;
+    for (unsigned i = 0; i < 32; i++) if (id && alpc_pend[i].id == id) { cp = ap[alpc_pend[i].client].parent; break; }
+    if (cp < 0) return 0xC000000Du;
+    return alpc_accept(&objs[cp], arg(0), arg(1), req, (int)(arg(3) & 0xff));
+}
+
+static uint32_t sys_complete_connect_port(kernel *k) { (void)k; return ob_from_handle(arg(0)) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE; }
+
+// NtRequestWaitReplyPort(port, request, reply): a synchronous request. NtRequestPort: a datagram. NtReplyPort(port, reply).
+static uint32_t sys_request_wait_reply_port(kernel *k) { (void)k; return alpc_send_wait_receive(arg(0), ALPC_SYNC_REQUEST, arg(1), arg(2), 0, 0, 0); }
+static uint32_t sys_request_port(kernel *k) { (void)k; return alpc_send_wait_receive(arg(0), 0, arg(1), 0, 0, 0, 0); }
+static uint32_t sys_reply_port(kernel *k) { (void)k; return alpc_send_wait_receive(arg(0), 0, arg(1), 0, 0, 0, 0); }
 
 // NtAlpcOpenSenderProcess(handle *, port, client id, flags, desired access): a process handle for the sender of a
 // received message. The thread pool opens the sender of every connection request and refuses the connection when it
@@ -3683,6 +3753,12 @@ static const svc_impl impls[] = {
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
+    { "NtConnectPort", sys_connect_port },
+    { "NtAcceptConnectPort", sys_accept_connect_port },
+    { "NtCompleteConnectPort", sys_complete_connect_port },
+    { "NtRequestWaitReplyPort", sys_request_wait_reply_port },
+    { "NtRequestPort", sys_request_port },
+    { "NtReplyPort", sys_reply_port },
     { "NtSetDefaultHardErrorPort", sys_set_default_hard_error_port },
     { "NtReplyWaitReceivePort", sys_reply_wait_receive_port },
     { "NtCreatePort", sys_alpc_create_port }, // legacy LPC server port (csrsrv's SbApiPort): same object, same first two arguments
