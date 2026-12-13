@@ -10,10 +10,10 @@ CL     := --target=thumbv7-windows-msvc -O1 -ffreestanding -fno-stack-protector 
 LINK   := lld-link /machine:arm /nodefaultlib /subsystem:console
 
 $(BUILD)/nt-run: nt-run.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h | $(BUILD)
-	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-run.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-run.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@ -lm
 
 $(BUILD)/pe-info: pe-info.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h | $(BUILD)
-	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) pe-info.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) pe-info.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@ -lm
 
 $(BUILD)/%.obj: %.c | $(BUILD)
 	$(CLANG) $(CL) -c $< -o $@
@@ -35,10 +35,10 @@ A64CC ?= aarch64-linux-gnu-gcc
 A64   := $(BUILD)/aarch64
 $(A64)/nt-run: nt-run.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h | $(BUILD)
 	mkdir -p $(A64)
-	$(A64CC) -O2 -std=gnu11 -D_GNU_SOURCE -static-pie -fPIE -Wall -Wextra -I$(TR) -I$(PE) nt-run.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+	$(A64CC) -O2 -std=gnu11 -D_GNU_SOURCE -static-pie -fPIE -Wall -Wextra -I$(TR) -I$(PE) nt-run.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@ -lm
 $(A64)/m0-run: $(TR)/m0-run.c $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h | $(BUILD)
 	mkdir -p $(A64)
-	$(A64CC) -O2 -std=gnu11 -static-pie -fPIE -Wall -Wextra -I$(TR) $(TR)/m0-run.c $(TR)/decode.c $(TR)/exec.c -o $@
+	$(A64CC) -O2 -std=gnu11 -static-pie -fPIE -Wall -Wextra -I$(TR) $(TR)/m0-run.c $(TR)/decode.c $(TR)/exec.c -o $@ -lm
 # Everything to push: the two runners plus the (architecture independent) guest images.
 phone: $(A64)/nt-run $(A64)/m0-run $(BUILD)/hello-nt.exe $(BUILD)/ntdll.dll
 	$(MAKE) -C $(TR) build/bench-guest build/bench-native

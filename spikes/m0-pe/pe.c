@@ -41,6 +41,20 @@ static void dir(const uint8_t *f, const struct hdr *h, unsigned i, uint32_t *rva
   if (i < h->ndirs) { *rva = r32(f + h->dir_off + i * 8); *sz = r32(f + h->dir_off + i * 8 + 4); }
 }
 
+int pe_section(const uint8_t *f, size_t len, const char *name, uint32_t *raw_off, uint32_t *raw_size, uint32_t *virt_size) {
+  struct hdr h; int s = parse(f, len, &h);
+  if (s) return s;
+  for (uint32_t i = 0; i < h.nsec; i++) {
+    const uint8_t *sh = f + h.sec_off + i * 40;
+    if (strncmp((const char *)sh, name, 8)) continue;
+    uint32_t off = r32(sh + 20), sz = r32(sh + 16);
+    if (off > len || sz > len - off) return PE_E_TRUNCATED;
+    *raw_off = off; *raw_size = sz; *virt_size = r32(sh + 8);
+    return PE_OK;
+  }
+  return PE_E_BAD_HEADER;
+}
+
 int pe_probe(const uint8_t *f, size_t len, struct pe_info *o) {
   struct hdr h; int s = parse(f, len, &h);
   if (s) return s;

@@ -78,6 +78,7 @@ typedef struct {
     int obj;                 // process object index
     int exited;
     uint32_t exit_status;
+    uint32_t creator;        // pid of the process whose NtCreateUserProcess made this one
 } process;
 
 static process procs[MAX_PROC];
@@ -162,6 +163,7 @@ static void build_kuser_mem(uint8_t *mem)
     mem_wr16(mem, KUSER + 0x2e, 0x01c4);
     for (size_t i = 0; root[i]; i++) mem_wr16(mem, KUSER + 0x30 + 2 * (uint32_t)i, (uint16_t)root[i]);
     mem_wr32(mem, KUSER + 0x260, 10586);                   // NtBuildNumber
+    mem_wr32(mem, KUSER + 0x2e8, 0x80000);                 // NumberOfPhysicalPages (as SystemBasicInformation says)
     mem_wr32(mem, KUSER + 0x264, 1);                       // NtProductType
     mem[KUSER + 0x268] = 1;                                // ProductTypeIsValid
     mem_wr16(mem, KUSER + 0x26a, 5);                       // NativeProcessorArchitecture: ARM
@@ -188,6 +190,29 @@ static void load_nls_mem(uint8_t *mem, uint32_t peb_off, uint32_t at, const char
     free(b);
 }
 
+// The kernel maps the API set schema (the ".apiset" section of apisetschema.dll) into every process and points
+// PEB.ApiSetMap at it; ntdll's loader resolves api-ms-win-* imports through it. Without it those names are looked up
+// as files and the load fails (STATUS_DLL_NOT_FOUND).
+#define APISET_BASE 0x7ff40000u
+#define APISET_MAX 0x40000u
+static void load_apiset_mem(uint8_t *mem)
+{
+    char path[512];
+    size_t len;
+    uint8_t *b;
+    uint32_t off, raw, virt;
+
+    snprintf(path, sizeof path, "%s/apisetschema.dll", K.dir);
+    if (!(b = slurp(path, &len))) return;                  // optional: only processes with api-ms-win imports need it
+    if (pe_section(b, len, ".apiset", &off, &raw, &virt) == PE_OK && raw && raw <= APISET_MAX) {
+        memcpy(mem + APISET_BASE, b + off, raw);
+        mem_wr32(mem, PEB + 0x38, APISET_BASE);            // ApiSetMap
+    } else {
+        fprintf(stderr, "nt-boot: warning: apisetschema.dll has no usable .apiset section, api-ms-win-* imports will not resolve\n");
+    }
+    free(b);
+}
+
 // The parts of the PEB every process gets: versions, processors, NLS. The loader fills in the rest.
 static void build_peb_mem(uint8_t *mem, uint32_t image_base)
 {
@@ -203,6 +228,7 @@ static void build_peb_mem(uint8_t *mem, uint32_t image_base)
     load_nls_mem(mem, 0x58, 0x7ff80000u, "c_1252.nls");    // AnsiCodePageData
     load_nls_mem(mem, 0x5c, 0x7ff90000u, "c_437.nls");     // OemCodePageData
     load_nls_mem(mem, 0x60, 0x7ffa0000u, "l_intl.nls");    // UnicodeCaseTableData
+    load_apiset_mem(mem);
 }
 
 static void build_process(const char *image_path, uint32_t exe_base, uint32_t ntdll_base)
@@ -274,6 +300,7 @@ static int resolve_import(void *ctx, const char *dll, const char *name, uint16_t
     process *p = ctx;
     module *m = find_module_in(p, dll);
 
+    if (!m && name) return PE_RESOLVE_KEEP;   // a DLL the guest loader maps itself (API sets, lsasrv, ...): ntdll snaps the import
     if (!m || !name) {
         fprintf(stderr, "nt-boot: unresolved import %s!%s (ordinal %u)\n", dll, name ? name : "?", ordinal);
         return 1;
@@ -370,7 +397,14 @@ static const char *symbolize(uint32_t a, char *buf, size_t n)
     const module *m = module_of(a);
     const symbol *best = NULL;
 
-    if (!m) { snprintf(buf, n, "0x%08x", a); return buf; }
+    if (!m) {
+        extern const module *view_of(uint32_t a);
+        const module *v = view_of(a);
+
+        if (v) { snprintf(buf, n, "%s+0x%x", strrchr(v->name, '/') ? strrchr(v->name, '/') + 1 : v->name, a - v->base); return buf; }
+        snprintf(buf, n, "0x%08x", a);
+        return buf;
+    }
     if (strcasecmp(m->name, "ntdll.dll") == 0)
         for (size_t j = 0; j < K.nsyms; j++)
             if (K.syms[j].addr <= a && (!best || K.syms[j].addr > best->addr)) best = &K.syms[j];
@@ -405,7 +439,7 @@ static void dump_ring(void)
 // (case-insensitive), and a handle table pointing into it. Files, sections and registry keys come later.
 
 enum { OB_NONE, OB_DIR, OB_EVENT, OB_LINK, OB_PORT, OB_KEY, OB_FILE, OB_SECTION, OB_MUTANT, OB_SEMAPHORE, OB_THREAD, OB_IOPORT, OB_FACTORY, OB_PROCESS, OB_TOKEN, OB_OTHER };
-#define MAX_OBJECTS 512
+#define MAX_OBJECTS 4096   // objects are never freed (a closed handle keeps its object): wininit + services used up 512
 #define MAX_HANDLES 1024
 #define HANDLE_BASE 0x100u
 
@@ -417,6 +451,7 @@ typedef struct {
     char target[192];   // symbolic link target; for a file the NT path it was opened with
     int signaled;
     uint32_t aux;       // key: offset in its hive
+    int hv;             // key: which hive (HV_SYSTEM, HV_SOFTWARE)
     int fd, is_dir;     // file: host descriptor (-1 for the virtual devices)
     uint64_t pos;       // file position
     char host[512];     // file: host path
@@ -476,6 +511,8 @@ static object *ob_from_handle(uint32_t h)
     return slot < 0 ? NULL : &objs[handle_obj[slot] - 1];
 }
 
+static int thread_object_of(int i);
+static int cur_thread(void);
 static int process_of_handle(uint32_t h);   // defined with NtQueryInformationProcess: a process object or this process
 static void process_terminate(int pi, uint32_t status);   // threads section: every thread of the process dies
 
@@ -483,12 +520,16 @@ static void ob_seed(void)
 {
     // What exists before smss runs. smss creates \Windows, \RPC Control, \Sessions and the rest itself.
     // \KnownDlls is created by smss on a real system, but this ntdll refuses to start without it.
-    static const char *dirs[] = { "\\", "\\KnownDlls", "\\Device", "\\KernelObjects", "\\ObjectTypes", "\\Driver", "\\GLOBAL??", "\\??" };
+    static const char *dirs[] = { "\\", "\\KnownDlls", "\\Device", "\\KernelObjects", "\\ObjectTypes", "\\Driver", "\\GLOBAL??", "\\??", "\\Security" };
 
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) ob_add(OB_DIR, dirs[i], NULL);
     ob_add(OB_LINK, "\\KnownDlls\\KnownDllPath", "C:\\Windows\\System32");
     ob_add(OB_LINK, "\\SystemRoot", "\\Device\\BootDevice\\Windows");
     objs[ob_add(OB_EVENT, "\\Device\\VolumesSafeForWriteAccess", NULL)].signaled = 1;
+    // The kernel creates these notification events for lsass.exe and the services that wait on it (not signaled).
+    ob_add(OB_EVENT, "\\Security\\LSA_AUTHENTICATION_INITIALIZED", NULL);
+    ob_add(OB_EVENT, "\\Security\\LSA_RPC_SERVER_ACTIVE", NULL);
+    ob_add(OB_EVENT, "\\Security\\SAM_SERVICE_STARTED", NULL);
 }
 
 // Read a UNICODE_STRING at `us` in `mem` as ASCII (the firmware's paths and command lines are ASCII).
@@ -600,6 +641,13 @@ static uint32_t sys_create_directory_object(kernel *k)
     (void)k;
     if (st) return st;
     if (ob_find(path) >= 0) {
+        // OBJ_OPENIF (0x80) opens the existing directory and says so with STATUS_OBJECT_NAME_EXISTS, as the kernel does.
+        if (in_guest(arg(2), 16) && (rd32(arg(2) + 12) & 0x80u) && objs[ob_find(path)].type == OB_DIR) {
+            uint32_t r = put_handle(arg(0), ob_find(path));
+
+            fprintf(stderr, "nt-boot: NtCreateDirectoryObject \"%s\" (exists, opened)\n", path);
+            return r ? r : 0x40000000u;
+        }
         fprintf(stderr, "nt-boot: NtCreateDirectoryObject \"%s\" (collision)\n", path);
         return 0xC0000035u; // STATUS_OBJECT_NAME_COLLISION
     }
@@ -665,6 +713,34 @@ static uint32_t event_state(unsigned set)
 static uint32_t sys_set_event(kernel *k) { (void)k; return event_state(1); }
 static uint32_t sys_reset_event(kernel *k) { (void)k; return event_state(0); }
 
+// NtSetInformationObject(handle, class, buffer, length): class 4 (handle flags: inherit, protect from close) and
+// class 5 (session information: the object becomes visible to the whole session) are accepted and need no state here.
+static uint32_t sys_set_information_object(kernel *k)
+{
+    (void)k;
+    if (!ob_from_handle(arg(0))) return STATUS_INVALID_HANDLE;
+    if (arg(1) != 4 && arg(1) != 5) return STATUS_INVALID_INFO_CLASS;
+    return STATUS_SUCCESS;
+}
+
+// NtQueryEvent(handle, class, buffer, length, return length *): class 0 EVENT_BASIC_INFORMATION {EventType (0 notification,
+// 1 synchronization), EventState}.
+static uint32_t sys_query_event(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t buf = arg(2), len = arg(3), ret = arg(4);
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->type != OB_EVENT) return 0xC0000024u;                        // STATUS_OBJECT_TYPE_MISMATCH
+    if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
+    if (len < 8 || !in_guest(buf, 8)) return 0xC0000004u;               // STATUS_INFO_LENGTH_MISMATCH
+    wr32(buf, o->auto_reset ? 1 : 0);
+    wr32(buf + 4, o->signaled ? 1 : 0);
+    if (ret && in_guest(ret, 4)) wr32(ret, 8);
+    return STATUS_SUCCESS;
+}
+
 // NtQuerySymbolicLinkObject(handle, UNICODE_STRING *target, ULONG *length)
 static uint32_t sys_query_symbolic_link_object(kernel *k)
 {
@@ -696,40 +772,49 @@ static uint32_t sys_close(kernel *k)
 }
 
 // ---- registry ---------------------------------------------------------------------------------
-// Read-only view of the SYSTEM hive from <dir>/config/SYSTEM (extracted from the firmware), mounted at
-// \Registry\Machine\System with CurrentControlSet pointing at the control set named by Select\Current.
-// Keys created by the program live in the object table with no hive behind them (empty); writes are accepted and dropped.
+// Read-only view of the SYSTEM and SOFTWARE hives from <dir>/config/ (extracted from the firmware), mounted at
+// \Registry\Machine\System (CurrentControlSet pointing at the control set named by Select\Current) and
+// \Registry\Machine\Software. Keys created by the program live in the object table with no hive behind them (empty);
+// writes are accepted and dropped.
 
-static hive sys_hive;
-static int sys_hive_state; // 0 not tried, 1 loaded, -1 missing
+enum { HV_SYSTEM, HV_SOFTWARE, HV_SAM, HV_SECURITY, HV_COUNT };
+static const char *const hive_file[HV_COUNT] = { "SYSTEM", "SOFTWARE", "SAM", "SECURITY" };
+static const char *const hive_mount[HV_COUNT] = { "\\Registry\\Machine\\System", "\\Registry\\Machine\\Software", "\\Registry\\Machine\\SAM", "\\Registry\\Machine\\Security" };
+static hive hives[HV_COUNT];
+static int hive_state[HV_COUNT]; // 0 not tried, 1 loaded, -1 missing
 
-static int reg_hive_ready(void)
+static int reg_hive_ready(int hv)
 {
     char path[512];
     size_t len;
     uint8_t *b;
 
-    if (sys_hive_state) return sys_hive_state > 0;
-    sys_hive_state = -1;
-    snprintf(path, sizeof path, "%s/config/SYSTEM", K.dir);
-    if (!(b = slurp(path, &len))) { fprintf(stderr, "nt-boot: warning: config/SYSTEM not found next to ntdll.dll, the registry is empty\n"); return 0; }
-    if (hive_open(&sys_hive, b, len)) { fprintf(stderr, "nt-boot: warning: config/SYSTEM is not a registry hive\n"); free(b); return 0; }
-    sys_hive_state = 1;
+    if (hive_state[hv]) return hive_state[hv] > 0;
+    hive_state[hv] = -1;
+    snprintf(path, sizeof path, "%s/config/%s", K.dir, hive_file[hv]);
+    if (!(b = slurp(path, &len))) { fprintf(stderr, "nt-boot: warning: config/%s not found next to ntdll.dll, that part of the registry is empty\n", hive_file[hv]); return 0; }
+    if (hive_open(&hives[hv], b, len)) { fprintf(stderr, "nt-boot: warning: config/%s is not a registry hive\n", hive_file[hv]); free(b); return 0; }
+    hive_state[hv] = 1;
     return 1;
 }
 
-// Offset of the key at `path` (absolute, \Registry\Machine\System\...) in the SYSTEM hive, 0 when it does not exist.
-static uint32_t reg_find(const char *path)
+// Offset of the key at `path` (absolute, under one of the mounts) in its hive, 0 when it does not exist; *hv is the hive.
+static uint32_t reg_find(const char *path, int *hv)
 {
-    static const char prefix[] = "\\Registry\\Machine\\System";
     char comp[256];
     uint32_t key;
     const char *p;
+    int h;
 
-    if (strncasecmp(path, prefix, sizeof prefix - 1) != 0 || (path[sizeof prefix - 1] && path[sizeof prefix - 1] != '\\')) return 0;
-    if (!reg_hive_ready()) return 0;
-    key = hive_root(&sys_hive);
-    for (p = path + sizeof prefix - 1; *p;) {
+    for (h = 0; h < HV_COUNT; h++) {
+        size_t ml = strlen(hive_mount[h]);
+
+        if (!strncasecmp(path, hive_mount[h], ml) && (!path[ml] || path[ml] == '\\')) break;
+    }
+    if (h == HV_COUNT || !reg_hive_ready(h)) return 0;
+    *hv = h;
+    key = hive_root(&hives[h]);
+    for (p = path + strlen(hive_mount[h]); *p;) {
         size_t n;
 
         while (*p == '\\') p++;
@@ -737,20 +822,20 @@ static uint32_t reg_find(const char *path)
         for (n = 0; p[n] && p[n] != '\\' && n + 1 < sizeof comp; n++) comp[n] = p[n];
         comp[n] = 0;
         p += n;
-        if (key == hive_root(&sys_hive) && !strcasecmp(comp, "CurrentControlSet")) {
+        if (h == HV_SYSTEM && key == hive_root(&hives[h]) && !strcasecmp(comp, "CurrentControlSet")) {
             hive_value v;
-            uint32_t sel = hive_find_subkey(&sys_hive, key, "Select"), cur = 1;
+            uint32_t sel = hive_find_subkey(&hives[h], key, "Select"), cur = 1;
 
-            if (sel && hive_find_value(&sys_hive, sel, "Current", &v) == 0 && v.data && v.len == 4)
+            if (sel && hive_find_value(&hives[h], sel, "Current", &v) == 0 && v.data && v.len == 4)
                 cur = (uint32_t)v.data[0] | (uint32_t)v.data[1] << 8 | (uint32_t)v.data[2] << 16 | (uint32_t)v.data[3] << 24;
             snprintf(comp, sizeof comp, "ControlSet%03u", cur);
         }
-        if (!(key = hive_find_subkey(&sys_hive, key, comp))) return 0;
+        if (!(key = hive_find_subkey(&hives[h], key, comp))) return 0;
     }
     return key;
 }
 
-static uint32_t reg_object(const char *path, uint32_t key, int *created)
+static uint32_t reg_object(const char *path, uint32_t key, int hv, int *created)
 {
     int o = ob_find(path);
 
@@ -758,6 +843,7 @@ static uint32_t reg_object(const char *path, uint32_t key, int *created)
     if (o >= 0) return objs[o].type == OB_KEY ? (uint32_t)o + 1 : 0;
     if ((o = ob_add(OB_KEY, path, NULL)) < 0) return 0;
     objs[o].aux = key;
+    objs[o].hv = hv;
     *created = 1;
     return (uint32_t)o + 1;
 }
@@ -819,7 +905,7 @@ static int key_hive_values(const object *o)
 {
     hive_key_info info = {0};
 
-    if (o->aux && reg_hive_ready() && hive_key_info_get(&sys_hive, o->aux, &info) == 0) return (int)info.values;
+    if (o->aux && reg_hive_ready(o->hv) && hive_key_info_get(&hives[o->hv], o->aux, &info) == 0) return (int)info.values;
     return 0;
 }
 
@@ -830,14 +916,14 @@ static int key_value_at(const object *o, uint32_t index, hive_value *out)
     hive_value tmp;
 
     if ((int)index < nh) {
-        if (hive_value_at(&sys_hive, o->aux, index, out) != 0) return -1;
+        if (hive_value_at(&hives[o->hv], o->aux, index, out) != 0) return -1;
         for (int i = 0; i < o->nov; i++)       // a value written by the program shadows the hive's
             if (!strcasecmp(o->ov[i].name, out->name)) { *out = ov_as_value(&o->ov[i]); break; }
         return 0;
     }
     index -= (uint32_t)nh;
     for (int i = 0; i < o->nov; i++) {
-        if (nh && o->aux && hive_find_value(&sys_hive, o->aux, o->ov[i].name, &tmp) == 0) continue;
+        if (nh && o->aux && hive_find_value(&hives[o->hv], o->aux, o->ov[i].name, &tmp) == 0) continue;
         if (index-- == 0) { *out = ov_as_value(&o->ov[i]); return 0; }
     }
     return -1;
@@ -848,7 +934,7 @@ static int key_find_value(const object *o, const char *name, hive_value *out)
     ovval *v = ov_find((object *)o, name);
 
     if (v) { *out = ov_as_value(v); return 0; }
-    return o->aux && reg_hive_ready() && hive_find_value(&sys_hive, o->aux, name, out) == 0 ? 0 : -1;
+    return o->aux && reg_hive_ready(o->hv) && hive_find_value(&hives[o->hv], o->aux, name, out) == 0 ? 0 : -1;
 }
 
 // Keys created in memory (no hive behind them) directly below `parent`.
@@ -879,17 +965,17 @@ static uint32_t sys_open_key(kernel *k)
 {
     char path[384];
     uint32_t st = oa_path(arg(2), path, sizeof path), key, o;
-    int created;
+    int created, hv = 0;
 
     (void)k;
     if (st) return st;
-    key = reg_find(path);
+    key = reg_find(path, &hv);
     if (!key && ob_find(path) < 0) {
         if (K.trace || strncasecmp(path, "\\Registry\\Machine\\System", 24) != 0)
             fprintf(stderr, "nt-boot: NtOpenKey \"%s\" (not found)\n", path);
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    o = reg_object(path, key, &created);
+    o = reg_object(path, key, hv, &created);
     return o ? put_handle(arg(0), (int)o - 1) : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
@@ -898,12 +984,12 @@ static uint32_t sys_create_key(kernel *k)
 {
     char path[384];
     uint32_t st = oa_path(arg(2), path, sizeof path), key, o, disp = 1;
-    int created;
+    int created, hv = 0;
 
     (void)k;
     if (st) return st;
-    key = reg_find(path);
-    o = reg_object(path, key, &created);
+    key = reg_find(path, &hv);
+    o = reg_object(path, key, hv, &created);
     if (!o) return 0xC000009Au;
     if (key || !created) disp = 2; // REG_OPENED_EXISTING_KEY
     else fprintf(stderr, "nt-boot: NtCreateKey \"%s\" (new, empty)\n", path);
@@ -1017,7 +1103,7 @@ static uint32_t sys_enumerate_value_key(kernel *k)
 }
 
 // KEY_BASIC_INFORMATION / KEY_NODE_INFORMATION for the key at `key`, named `name`.
-static uint32_t reg_key_node(uint32_t key, const char *name, uint32_t cls, uint32_t out, uint32_t len, uint32_t ret)
+static uint32_t reg_key_node(int hv, uint32_t key, const char *name, uint32_t cls, uint32_t out, uint32_t len, uint32_t ret)
 {
     uint8_t buf[600] = {0};
     hive_key_info info = {0};
@@ -1025,7 +1111,7 @@ static uint32_t reg_key_node(uint32_t key, const char *name, uint32_t cls, uint3
 
     if (nlen > 512) nlen = 512;
     if (cls != 0 && cls != 1) { fprintf(stderr, "nt-boot: registry key information class %u not handled\n", cls); return STATUS_INVALID_INFO_CLASS; }
-    if (key) hive_key_info_get(&sys_hive, key, &info);
+    if (key) hive_key_info_get(&hives[hv], key, &info);
     p32(buf, (uint32_t)info.last_write); p32(buf + 4, (uint32_t)(info.last_write >> 32));
     if (cls == 0) p32(buf + 12, nlen);
     else p32(buf + 20, nlen);
@@ -1046,12 +1132,12 @@ static uint32_t sys_enumerate_key(kernel *k)
     (void)k;
     if (!o) return STATUS_INVALID_HANDLE;
 
-    if (o->aux && reg_hive_ready() && hive_key_info_get(&sys_hive, o->aux, &info) == 0) nh = info.subkeys;
-    if (arg(1) < nh && (sub = hive_subkey(&sys_hive, o->aux, arg(1)))) {
-        hive_key_name(&sys_hive, sub, name, sizeof name);
-        return reg_key_node(sub, name, arg(2), arg(3), arg(4), arg(5));
+    if (o->aux && reg_hive_ready(o->hv) && hive_key_info_get(&hives[o->hv], o->aux, &info) == 0) nh = info.subkeys;
+    if (arg(1) < nh && (sub = hive_subkey(&hives[o->hv], o->aux, arg(1)))) {
+        hive_key_name(&hives[o->hv], sub, name, sizeof name);
+        return reg_key_node(o->hv, sub, name, arg(2), arg(3), arg(4), arg(5));
     }
-    if (arg(1) >= nh && key_overlay_child(o, arg(1) - nh, name, sizeof name) == 0) return reg_key_node(0, name, arg(2), arg(3), arg(4), arg(5));
+    if (arg(1) >= nh && key_overlay_child(o, arg(1) - nh, name, sizeof name) == 0) return reg_key_node(0, 0, name, arg(2), arg(3), arg(4), arg(5));
     return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
 }
 
@@ -1066,18 +1152,18 @@ static uint32_t sys_query_key(kernel *k)
     if (cls == 0 || cls == 1) {
         const char *last = strrchr(o->name, '\\');
 
-        return reg_key_node(o->aux, last ? last + 1 : o->name, cls, arg(2), arg(3), arg(4));
+        return reg_key_node(o->hv, o->aux, last ? last + 1 : o->name, cls, arg(2), arg(3), arg(4));
     }
     if (cls == 2) { // KeyFullInformation
         uint8_t buf[48] = {0};
         hive_key_info info = {0};
 
-        if (o->aux && reg_hive_ready()) hive_key_info_get(&sys_hive, o->aux, &info);
+        if (o->aux && reg_hive_ready(o->hv)) hive_key_info_get(&hives[o->hv], o->aux, &info);
         info.subkeys += key_overlay_children(o);
         for (int i = 0; i < o->nov; i++) {
             uint32_t nl = (uint32_t)strlen(o->ov[i].name) * 2;
 
-            info.values += !(o->aux && reg_hive_ready() && hive_find_value(&sys_hive, o->aux, o->ov[i].name, &(hive_value){0}) == 0);
+            info.values += !(o->aux && reg_hive_ready(o->hv) && hive_find_value(&hives[o->hv], o->aux, o->ov[i].name, &(hive_value){0}) == 0);
             if (nl > info.max_value_name) info.max_value_name = nl;
             if (o->ov[i].len > info.max_value_data) info.max_value_data = o->ov[i].len;
         }
@@ -1086,6 +1172,25 @@ static uint32_t sys_query_key(kernel *k)
         p32(buf + 20, info.subkeys); p32(buf + 24, info.max_subkey_name); p32(buf + 32, info.values);
         p32(buf + 36, info.max_value_name); p32(buf + 40, info.max_value_data);
         return reg_return(buf, 44, 44, arg(2), arg(3), arg(4));
+    }
+    if (cls == 4) { // KeyCachedInformation: LastWriteTime, TitleIndex, SubKeys, MaxNameLen, Values, MaxValueNameLen, MaxValueDataLen, NameLength
+        uint8_t buf[36] = {0};
+        hive_key_info info = {0};
+
+        if (o->aux && reg_hive_ready(o->hv)) hive_key_info_get(&hives[o->hv], o->aux, &info);
+        info.subkeys += key_overlay_children(o);
+        for (int i = 0; i < o->nov; i++) {
+            uint32_t nl = (uint32_t)strlen(o->ov[i].name) * 2;
+
+            info.values += !(o->aux && reg_hive_ready(o->hv) && hive_find_value(&hives[o->hv], o->aux, o->ov[i].name, &(hive_value){0}) == 0);
+            if (nl > info.max_value_name) info.max_value_name = nl;
+            if (o->ov[i].len > info.max_value_data) info.max_value_data = o->ov[i].len;
+        }
+        p32(buf, (uint32_t)info.last_write); p32(buf + 4, (uint32_t)(info.last_write >> 32));
+        p32(buf + 12, info.subkeys); p32(buf + 16, info.max_subkey_name); p32(buf + 20, info.values);
+        p32(buf + 24, info.max_value_name); p32(buf + 28, info.max_value_data);
+        p32(buf + 32, (uint32_t)strlen(o->name) * 2);
+        return reg_return(buf, 36, 36, arg(2), arg(3), arg(4));
     }
     if (cls == 3) { // KeyNameInformation: NameLength, Name
         uint8_t buf[800] = {0};
@@ -1112,7 +1217,7 @@ static object *seed_key(const char *path)
 
 static void reg_seed(void)
 {
-    static const char *plain[] = { "\\Registry\\Machine\\Hardware", "\\Registry\\Machine\\Hardware\\Description", "\\Registry\\Machine\\Hardware\\DeviceMap",
+    static const char *plain[] = { "\\Registry", "\\Registry\\Machine", "\\Registry\\User", "\\Registry\\Machine\\Hardware", "\\Registry\\Machine\\Hardware\\Description", "\\Registry\\Machine\\Hardware\\DeviceMap",
                                    "\\Registry\\Machine\\Hardware\\ResourceMap", "\\Registry\\Machine\\Hardware\\Description\\System\\CentralProcessor" };
     object *o;
 
@@ -1161,7 +1266,11 @@ static int is_virtual_device_path(const char *path)
 {
     static const char pipe[] = "\\Device\\NamedPipe", slot[] = "\\Device\\Mailslot";
 
-    return !strncasecmp(path, pipe, sizeof pipe - 1) || !strncasecmp(path, slot, sizeof slot - 1);
+    static const char condrv[] = "\\Device\\ConDrv";
+
+    if (!strcasecmp(path, "\\Device\\CNG") || !strcasecmp(path, "\\Device\\KsecDD")) return 1; // kernel crypto driver: bcryptprimitives opens it in DllMain
+    return !strncasecmp(path, pipe, sizeof pipe - 1) || !strncasecmp(path, slot, sizeof slot - 1) ||
+           !strncasecmp(path, condrv, sizeof condrv - 1); // console driver: a handle with no behind it (conkbd opens \Device\ConDrv\Broker)
 }
 
 // IO_STATUS_BLOCK: Status, Information
@@ -1193,7 +1302,7 @@ static uint32_t file_open(const char *path, uint32_t disposition, uint32_t optio
         }
         o = ob_find(trimmed);
         if (o >= 0 && disposition == 2) return 0xC0000035u;                       // STATUS_OBJECT_NAME_COLLISION
-        if (o < 0 && (disposition == 1 || disposition == 4)) {
+        if (o < 0 && (disposition == 1 || disposition == 4) && strncasecmp(trimmed, "\\Device\\ConDrv", 14) && strcasecmp(trimmed, "\\Device\\CNG") && strcasecmp(trimmed, "\\Device\\KsecDD")) {
             if (strcasecmp(trimmed, "\\Device\\NamedPipe") && strcasecmp(trimmed, "\\Device\\Mailslot")) return STATUS_OBJECT_NAME_NOT_FOUND;
         }
         if (o < 0) { fprintf(stderr, "nt-boot: file \"%s\" (virtual)\n", trimmed); o = ob_add(OB_FILE, trimmed, NULL); }
@@ -1237,6 +1346,7 @@ static uint32_t sys_open_file(kernel *k)
     uint32_t st = oa_path(arg(2), path, sizeof path);
 
     (void)k;
+    if (st) fprintf(stderr, "nt-boot: NtOpenFile: object name not readable (status %#x, ObjectAttributes %#x, root %#x)\n", st, arg(2), in_guest(arg(2), 12) ? rd32(arg(2) + 4) : 0);
     return st ? st : file_open(path, 1, arg(5), arg(1), arg(0), arg(3));
 }
 
@@ -1460,6 +1570,24 @@ static void shm_sync_in(int proc)    // section backing -> process memory
 
 // Map an anonymous section by value: give this process a view of the shared backing. The bytes of every other
 // live view are folded into the backing first, so a parameter block written by the creator arrives intact.
+// Map the shared backing of section `o` into process `pi` (not necessarily the running one); returns the base, 0 on failure.
+static uint32_t map_shared_into(int pi, object *o, uint32_t size)
+{
+    uint32_t base;
+    process *p = &procs[pi];
+
+    if (!o->shm) {
+        o->shm_len = (uint32_t)o->size;
+        if (o->shm_len < size) o->shm_len = size;
+        if (!(o->shm = calloc(1, o->shm_len))) return 0;
+    }
+    for (int q = 0; q < nprocs; q++) shm_sync_out(q);
+    if (!(base = proc_alloc(p, size))) return 0;
+    memcpy(p->mem + base, o->shm, size < o->shm_len ? size : o->shm_len);
+    shm_view_add((int)(o - objs), pi, base, size);
+    return base;
+}
+
 static uint32_t map_shared_section(object *o, uint32_t pbase, uint32_t pview, uint32_t size)
 {
     uint32_t base, sec = (uint32_t)(o - objs);
@@ -1588,9 +1716,21 @@ static uint32_t sys_query_directory_object(kernel *k)
 // NtDuplicateObject(source process, source handle, target process, target handle *, access, attributes, options): this process only.
 static uint32_t sys_duplicate_object(kernel *k)
 {
-    int slot = handle_slot(arg(1)), o;
+    int slot = arg(1) == 0xffffffffu || arg(1) == 0xfffffffeu ? -2 : handle_slot(arg(1)), o;
 
     (void)k;
+    if (slot == -2) {                                   // pseudo handles: -1 is the process, -2 the calling thread (as a real handle)
+        int pi = process_of_handle(arg(0));
+
+        o = arg(1) == 0xffffffffu ? (pi >= 0 ? procs[pi].obj : -1) : thread_object_of(cur_thread());
+        if (o < 0) return STATUS_INVALID_HANDLE;
+        if (arg(3)) {
+            uint32_t st = put_handle(arg(3), o);
+
+            if (st) return st;
+        }
+        return STATUS_SUCCESS;
+    }
     if (slot < 0) return STATUS_INVALID_HANDLE;
     o = handle_obj[slot] - 1;
     if (arg(3)) {
@@ -1612,8 +1752,15 @@ static int resolve_unbound(void *ctx, const char *dll, const char *name, uint16_
     return PE_RESOLVE_KEEP;                                // the loader in the guest snaps the imports
 }
 
-static module views[16];
+#define MAX_VIEWS 128
+static module views[MAX_VIEWS];
 static int nviews;
+const module *view_of(uint32_t a)
+{
+    for (int i = nviews - 1; i >= 0; i--)
+        if (a >= views[i].base && a < views[i].base + views[i].size) return &views[i];
+    return NULL;
+}
 static void fill_image_information(uint32_t at, const char *host);
 
 // Is [base, base+size) free in the running process: inside guest memory and clear of its loaded modules and views?
@@ -1650,7 +1797,7 @@ static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
     rc = pe_map(file, len, K.cpu.mem + base, info.size_of_image, base, resolve_unbound, NULL);
     free(file);
     if (rc != PE_OK) { fprintf(stderr, "nt-boot: image view of \"%s\": pe_map status %d\n", o->host, rc); return 0xC000007Bu; }
-    if (nviews < 16) {
+    if (nviews < MAX_VIEWS) {
         snprintf(views[nviews].name, sizeof views[nviews].name, "%s", o->host);
         views[nviews].base = base; views[nviews].size = info.size_of_image; views[nviews].entry = 0;
         nviews++;
@@ -1922,6 +2069,14 @@ static void fill_image_information(uint32_t at, const char *host)
 
 // NtCreateUserProcess(ProcessHandle *, ThreadHandle *, process access, thread access, process OA, thread OA,
 // process flags, thread flags, RTL_USER_PROCESS_PARAMETERS *, PS_CREATE_INFO *, PS_ATTRIBUTE_LIST *).
+// -a also.exe: just before the session smss starts wininit.exe, start this program too (lsass.exe: wininit's compositor
+// start-up asks LSA, and nothing else starts it yet). It gets the caller's process parameters and is not suspended.
+static const char *also_program;
+static int also_done;
+static const char *force_host;
+static uint32_t also_pid, also_tid, also_entry, also_ph, also_th, also_msgid;   // the -a process, as the SB message names it
+static int also_ti = -1;
+
 static uint32_t sys_create_user_process(kernel *k)
 {
     uint32_t ph = arg(0), th = arg(1), params = arg(8), ci = arg(9), al = arg(10);
@@ -1937,7 +2092,10 @@ static uint32_t sys_create_user_process(kernel *k)
 
     image[0] = 0;
     if (params && in_guest(params, 0x90)) ustr_read_mem(K.cpu.mem, params + 0x38, image, sizeof image);
-    if (!image[0] || hostfs_resolve(K.dir, image, host, sizeof host, &is_dir) != 0 || is_dir) {
+    if (force_host) {
+        snprintf(host, sizeof host, "%s", force_host);
+        snprintf(image, sizeof image, "%s", force_host);
+    } else if (!image[0] || hostfs_resolve(K.dir, image, host, sizeof host, &is_dir) != 0 || is_dir) {
         if (!attr_image_name(al, attr_name, sizeof attr_name)) {
             fprintf(stderr, "nt-boot: NtCreateUserProcess image \"%s\" not found\n", image);
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1948,6 +2106,25 @@ static uint32_t sys_create_user_process(kernel *k)
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
     }
+    if (also_program && !also_done && !force_host && strcasecmp(strrchr(host, '/') ? strrchr(host, '/') + 1 : host, "wininit.exe") == 0) {
+        char ah[1024];
+        int dir = 0;
+
+        char nt[512];
+
+        also_done = 1;
+        snprintf(nt, sizeof nt, "\\??\\C:\\Windows\\System32\\%s", also_program);
+        if (hostfs_resolve(K.dir, nt, ah, sizeof ah, &dir) == 0 && !dir) {
+            uint32_t r;
+
+            force_host = ah;
+            r = sys_create_user_process(k);
+            force_host = NULL;
+            fprintf(stderr, "nt-boot: -a \"%s\" started first: status %#x\n", also_program, r);
+        } else {
+            fprintf(stderr, "nt-boot: -a \"%s\" not found in the folder\n", also_program);
+        }
+    }
     for (pi = 1; pi < nprocs; pi++) if (!procs[pi].mem) break;             // reuse a dead process slot
     if (pi == nprocs) {
         if (nprocs == MAX_PROC) return 0xC000009Au;                        // STATUS_INSUFFICIENT_RESOURCES
@@ -1955,6 +2132,7 @@ static uint32_t sys_create_user_process(kernel *k)
     }
     p = &procs[pi];
     memset(p, 0, sizeof *p);
+    p->creator = procs[curproc].pid;
     shm_forget(pi);                     // views of a previous occupant of this slot no longer exist
     p->mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p->mem == MAP_FAILED) { p->mem = NULL; return 0xC0000017u; }
@@ -1987,10 +2165,19 @@ static uint32_t sys_create_user_process(kernel *k)
     }
     build_kuser_mem(p->mem);
     build_peb_mem(p->mem, image_base);
+    // PEB.CsrServerReadOnlySharedMemoryBase (+0x248): where csrss maps the shared section. The kernel hands it to every new process;
+    // kernelbase derives BaseStaticServerData from it (the client view base minus this, plus the server's pointer).
+    for (int q = 0; q < nprocs; q++) {
+        uint32_t v;
+
+        if (q == pi || !procs[q].mem || procs[q].exited) continue;
+        memcpy(&v, procs[q].mem + PEB + 0x248, 4);
+        if (v) { mem_wr32(p->mem, PEB + 0x248, v); break; }
+    }
     p->image_base = image_base;
 
     // The first thread starts at the image entry, as the kernel's does, with PEB as its argument.
-    if ((ti = thread_create(pi, procs[pi].mods[procs[pi].nmods - 1].entry, PEB, 0, (arg(7) & 1) != 0, -1)) < 0) {
+    if ((ti = thread_create(pi, procs[pi].mods[procs[pi].nmods - 1].entry, PEB, 0, (force_host || (arg(7) & 1) != 0), -1)) < 0) {
         st = 0xC000009Au;
         goto fail;
     }
@@ -2022,6 +2209,10 @@ static uint32_t sys_create_user_process(kernel *k)
                 if (ret && in_guest(ret, 4)) wr32(ret, 0x30);
             }
         }
+    }
+    if (force_host) {
+        also_pid = p->pid; also_tid = thread_id_of(ti); also_ti = ti; also_entry = p->mods[p->nmods - 1].entry;
+        also_ph = rd32(ph); also_th = rd32(th);
     }
     fprintf(stderr, "nt-boot: NtCreateUserProcess \"%s\" -> process %#x, thread %#x, image %#x%s\n", image, p->pid, thread_id_of(ti),
             image_base, (arg(7) & 1) ? " (suspended)" : "");
@@ -2066,16 +2257,78 @@ static uint32_t sys_adjust_privileges_token(kernel *k)
     return STATUS_SUCCESS;
 }
 
-// NtQueryInformationToken(handle, class, buffer, length, return length *): only TokenStatistics, and it describes an
-// impersonation token of SYSTEM, which is what the ALPC servers (running as SYSTEM) see.
+// NtQueryInformationToken(handle, class, buffer, length, return length *): TokenUser (the SYSTEM sid) and
+// TokenStatistics (an impersonation token of SYSTEM, which is what the ALPC servers see). The pseudo handles -4
+// (process token) and -6 (effective token) name the token of the calling process.
 static uint32_t sys_query_information_token(kernel *k)
 {
-    uint32_t buf = arg(2), len = arg(3), ret = arg(4);
-    object *o = ob_from_handle(arg(0));
+    static const uint8_t system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };    // S-1-5-18
+    uint32_t h = arg(0), cls = arg(1), buf = arg(2), len = arg(3), ret = arg(4);
+    object *o = (h == 0xfffffffcu || h == 0xfffffffau) ? NULL : ob_from_handle(h);
 
     (void)k;
-    if (!o || o->type != OB_TOKEN) return STATUS_INVALID_HANDLE;
-    if (arg(1) != 10) return STATUS_INVALID_INFO_CLASS;                  // TokenStatistics
+    if (h != 0xfffffffcu && h != 0xfffffffau && (!o || o->type != OB_TOKEN)) return STATUS_INVALID_HANDLE;
+    if (cls == 1) {                                                      // TokenUser: {Sid *, Attributes}, then the sid
+        if (len < 20 || !in_guest(buf, 20)) { if (ret && in_guest(ret, 4)) wr32(ret, 20); return 0xC0000023u; } // STATUS_BUFFER_TOO_SMALL
+        wr32(buf, buf + 8);
+        wr32(buf + 4, 0);
+        memcpy(K.cpu.mem + buf + 8, system_sid, sizeof system_sid);
+        if (ret && in_guest(ret, 4)) wr32(ret, 20);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 4 || cls == 5) {                                          // TokenOwner, TokenPrimaryGroup: {Sid *}, then the sid
+        if (len < 16 || !in_guest(buf, 16)) { if (ret && in_guest(ret, 4)) wr32(ret, 16); return 0xC0000023u; }
+        wr32(buf, buf + 4);
+        memcpy(K.cpu.mem + buf + 4, system_sid, sizeof system_sid);
+        if (ret && in_guest(ret, 4)) wr32(ret, 16);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 25) {                                                     // TokenIntegrityLevel: {Sid *, Attributes}, then S-1-16-16384 (system)
+        static const uint8_t system_il[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0, 0x40, 0, 0 };
+
+        if (len < 20 || !in_guest(buf, 20)) { if (ret && in_guest(ret, 4)) wr32(ret, 20); return 0xC0000023u; }
+        wr32(buf, buf + 8);
+        wr32(buf + 4, 0x60);                                             // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+        memcpy(K.cpu.mem + buf + 8, system_il, sizeof system_il);
+        if (ret && in_guest(ret, 4)) wr32(ret, 20);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 6) {                                                      // TokenDefaultDacl: {Acl *}, then an ACL granting SYSTEM everything
+        if (len < 32 || !in_guest(buf, 32)) { if (ret && in_guest(ret, 4)) wr32(ret, 32); return 0xC0000023u; }
+        memset(K.cpu.mem + buf, 0, 32);
+        wr32(buf, buf + 4);
+        K.cpu.mem[buf + 4] = 2;                                          // AclRevision
+        K.cpu.mem[buf + 6] = 28;                                         // AclSize
+        K.cpu.mem[buf + 8] = 1;                                          // AceCount
+        K.cpu.mem[buf + 12] = 0;                                         // ACCESS_ALLOWED_ACE_TYPE
+        K.cpu.mem[buf + 14] = 20;                                        // AceSize
+        wr32(buf + 16, 0x10000000u);                                     // GENERIC_ALL
+        memcpy(K.cpu.mem + buf + 20, system_sid, sizeof system_sid);
+        if (ret && in_guest(ret, 4)) wr32(ret, 32);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 41) {                                                     // TokenProcessTrustLevel: {Sid *} with no trust level
+        if (len < 4 || !in_guest(buf, 4)) { if (ret && in_guest(ret, 4)) wr32(ret, 4); return 0xC0000023u; }
+        wr32(buf, 0);
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 2 || cls == 3) {                                          // TokenGroups, TokenPrivileges: a count of 0
+        if (len < 4 || !in_guest(buf, 4)) { if (ret && in_guest(ret, 4)) wr32(ret, 4); return 0xC0000023u; }
+        wr32(buf, 0);
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 12 || cls == 15 || cls == 18 || cls == 20 || cls == 24 || cls == 29 || cls == 0x28 || cls == 0x2a) { // one ULONG: session id, sandbox inert, elevation type,
+        if (len < 4 || !in_guest(buf, 4)) {                                              // elevation, virtualization allowed, is AppContainer
+            if (ret && in_guest(ret, 4)) wr32(ret, 4);
+            return 0xC0000023u;
+        }
+        wr32(buf, cls == 20 ? 1 : 0);                                    // the SYSTEM token is elevated; the rest are 0
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls != 10) return STATUS_INVALID_INFO_CLASS;                     // TokenStatistics
     if (len < 0x38 || !in_guest(buf, 0x38)) return 0xC0000004u;          // STATUS_INFO_LENGTH_MISMATCH
     memset(K.cpu.mem + buf, 0, 0x38);
     wr32(buf + 0x08, 0x3e7);                                             // AuthenticationId.LowPart: SYSTEM
@@ -2088,6 +2341,138 @@ static uint32_t sys_status_access_denied(kernel *k) { (void)k; return 0xC0000022
 
 static uint32_t sys_ok(kernel *k) { (void)k; return STATUS_SUCCESS; }
 
+// NtAllocateLocallyUniqueId(LUID *): a counter, starting above the well-known LUIDs (0x3e7 system, 0x3e4 network service, ...).
+static uint32_t sys_allocate_luid(kernel *k)
+{
+    static uint32_t next_luid = 0x1000;
+
+    (void)k;
+    if (!in_guest(arg(0), 8)) return STATUS_ACCESS_VIOLATION;
+    wr32(arg(0), next_luid++);
+    wr32(arg(0) + 4, 0);
+    return STATUS_SUCCESS;
+}
+
+// NtQueryWnfStateData(state name *, type id *, explicit scope, change stamp *, buffer, buffer size *): nothing publishes a WNF state
+// here, so every state reads as never updated: change stamp 0, no data.
+// NtDuplicateToken(token, access, OBJECT_ATTRIBUTES *, effective only, type, new token *): there is one token (SYSTEM); a copy is the same object.
+static uint32_t sys_duplicate_token(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o || o->type != OB_TOKEN) return STATUS_INVALID_HANDLE;
+    if (!in_guest(arg(5), 4)) return STATUS_ACCESS_VIOLATION;
+    return put_handle(arg(5), (int)(o - objs));
+}
+
+// NtQuerySecurityAttributesToken(token, names *, count, buffer, length, return length *): the token has no security attributes
+// (TOKEN_SECURITY_ATTRIBUTES_INFORMATION: Version 1, Reserved 0, AttributeCount 0).
+static uint32_t sys_query_security_attributes_token(kernel *k)
+{
+    uint32_t buf = arg(3), len = arg(4), ret = arg(5), n = len < 12 ? len : 12;
+
+    (void)k;
+    if (ret && in_guest(ret, 4)) wr32(ret, 12);
+    if (len < 12) return 0xC0000023u;                       // STATUS_BUFFER_TOO_SMALL
+    if (!in_guest(buf, n)) return STATUS_ACCESS_VIOLATION;
+    memset(K.cpu.mem + buf, 0, n);
+    wr16(buf, 1);
+    return STATUS_SUCCESS;
+}
+
+// NtQueryWnfStateNameInformation(state name *, class, scope *, buffer, length): class 1 (does the name exist) answers TRUE.
+static uint32_t sys_query_wnf_state_name_information(kernel *k)
+{
+    (void)k;
+    if (arg(1) != 1) { fprintf(stderr, "nt-boot: NtQueryWnfStateNameInformation class %u not handled\n", arg(1)); return STATUS_INVALID_INFO_CLASS; }
+    if (arg(4) < 4 || !in_guest(arg(3), 4)) return 0xC0000004u;
+    wr32(arg(3), 1);
+    return STATUS_SUCCESS;
+}
+
+// NtPrivilegeCheck(token, PRIVILEGE_SET *, BOOLEAN *result): the token (SYSTEM) holds every privilege.
+static uint32_t sys_privilege_check(kernel *k)
+{
+    (void)k;
+    if (!in_guest(arg(2), 1)) return STATUS_ACCESS_VIOLATION;
+    K.cpu.mem[arg(2)] = 1;
+    return STATUS_SUCCESS;
+}
+
+// NtNotifyChangeKey(key, event, apc, apc context, IO_STATUS_BLOCK *, filter, subtree, buffer, length, asynchronous): the registry
+// never changes under the program, so the notification stays pending for ever.
+static uint32_t sys_notify_change_key(kernel *k)
+{
+    (void)k;
+    if (!ob_from_handle(arg(0))) return STATUS_INVALID_HANDLE;
+    return 0x103u;                                           // STATUS_PENDING
+}
+
+// NtMapCMFModule(...): the compatibility "CMF" module map (time zone name lookup): there is none.
+static uint32_t sys_map_cmf_module(kernel *k) { (void)k; return 0xC0000225u; }  // STATUS_NOT_FOUND
+
+// NtAccessCheck(SD, token, desired, generic mapping, privilege set *, privilege set length *, granted access *, access status *):
+// everything is granted: the caller is SYSTEM and no descriptor here is restrictive.
+static uint32_t sys_access_check(kernel *k)
+{
+    uint32_t want = arg(2), granted = arg(6), status = arg(7);
+
+    (void)k;
+    if (!in_guest(granted, 4) || !in_guest(status, 4)) return STATUS_ACCESS_VIOLATION;
+    wr32(granted, (want & 0x02000000u) ? 0x001f01ffu : want);       // MAXIMUM_ALLOWED: full access
+    wr32(status, 0);
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0);
+    return STATUS_SUCCESS;
+}
+
+// NtAlpcQueryInformationMessage(port, message, class, buffer, length, return length *): class 1 (token modified id, a LUID) and 2
+// (direct status) are zero; the sender's SID (class 0) is not provided.
+static uint32_t sys_alpc_query_information_message(kernel *k)
+{
+    uint32_t cls = arg(2), buf = arg(3), len = arg(4), need = cls == 1 ? 8 : 4;
+
+    (void)k;
+    if (cls != 1 && cls != 2) { fprintf(stderr, "nt-boot: NtAlpcQueryInformationMessage class %u not handled\n", cls); return STATUS_INVALID_INFO_CLASS; }
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), need);
+    if (len < need) return 0xC0000004u;
+    if (!in_guest(buf, need)) return STATUS_ACCESS_VIOLATION;
+    memset(K.cpu.mem + buf, 0, need);
+    return STATUS_SUCCESS;
+}
+
+// NtShutdownSystem(action): wininit/services ask for it when start-up fails: the run ends here.
+static uint32_t sys_shutdown_system(kernel *k)
+{
+    (void)k;
+    fprintf(stderr, "nt-boot: NtShutdownSystem(action %u): the guest shuts the system down; ending the run\n", arg(0));
+    K.full_status = 0; K.status = 0; K.exited = 1;
+    return SVC_BLOCKED;
+}
+
+static uint32_t sys_query_wnf_state_data(kernel *k)
+{
+    (void)k;
+    if (K.trace) fprintf(stderr, "nt-boot: NtQueryWnfStateData state %#x:%#x (never published)\n", in_guest(arg(0), 8) ? rd32(arg(0)) : 0,
+                         in_guest(arg(0), 8) ? rd32(arg(0) + 4) : 0);
+    if (arg(3) && in_guest(arg(3), 4)) wr32(arg(3), 0);
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0);
+    return STATUS_SUCCESS;
+}
+
+// NtSetTimer2(timer, due time *, period *, parameters *): timers are plain objects here and never fire; the call is accepted so the
+// thread pool (TpSetTimer) goes on. Only long timeouts have been seen (a 30 s relative due time from dwminit).
+static uint32_t sys_set_timer2(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (K.trace) fprintf(stderr, "nt-boot: NtSetTimer2 handle %#x due %#x:%#x (never fires)\n", arg(0),
+                         in_guest(arg(1), 8) ? rd32(arg(1) + 4) : 0, in_guest(arg(1), 8) ? rd32(arg(1)) : 0);
+    return STATUS_SUCCESS;
+}
+
 // NtTerminateProcess(handle, status): 0 / -1 / a process handle; the calling process ends when its threads do.
 static uint32_t sys_terminate_process(kernel *k)
 {
@@ -2095,6 +2480,32 @@ static uint32_t sys_terminate_process(kernel *k)
 
     (void)k;
     if (pi < 0) return STATUS_INVALID_HANDLE;
+    if (K.trace && arg(1) != 0 && arg(1) != 0xC0000409u && pi == curproc) {      // an error exit: who called it
+        char b[160];
+        uint32_t fp = K.cpu.r[11];
+
+        fprintf(stderr, "nt-boot: NtTerminateProcess(%#x) from %s; TEB %#x LastErrorValue %#x LastStatusValue %#x\n", arg(1),
+                symbolize(K.cpu.r[14], b, sizeof b), K.cpu.tpidrurw, rd32(K.cpu.tpidrurw + 0x34), rd32(K.cpu.tpidrurw + 0x1250));
+        for (int d = 0; d < 16 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+            fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+            if (rd32(fp) <= fp) break;
+            fp = rd32(fp);
+        }
+    }
+    if (arg(1) == 0xC0000409u && pi == curproc) {        // STATUS_STACK_BUFFER_OVERRUN: a fail fast; show where it came from
+        uint32_t sp = K.cpu.r[13];
+        char buf[160];
+
+        fprintf(stderr, "nt-boot: fail fast in pid %#x, code words at r1 %#x, lr %s; code addresses on the stack:\n", procs[pi].pid, K.cpu.r[1], symbolize(K.cpu.r[14], buf, sizeof buf));
+        for (int mi = 0; mi < procs[pi].nmods; mi++)
+            fprintf(stderr, "    module %-24s %#x size %#x\n", procs[pi].mods[mi].name, procs[pi].mods[mi].base, procs[pi].mods[mi].size);
+        for (uint32_t i = 0; i < 160 && in_guest(sp + 4 * i, 4); i++) {
+            const char *sym = symbolize(rd32(sp + 4 * i), buf, sizeof buf);
+
+            if (sym && strncmp(sym, "0x", 2) != 0) fprintf(stderr, "    [sp+%#x] %s\n", 4 * i, sym);
+            else if (rd32(sp + 4 * i) >= 0x6a000000u && rd32(sp + 4 * i) < 0x6b000000u) fprintf(stderr, "    [sp+%#x] ntdll %#x\n", 4 * i, rd32(sp + 4 * i));
+        }
+    }
     process_terminate(pi, arg(1));
     return pi == curproc ? SVC_BLOCKED : STATUS_SUCCESS;
 }
@@ -2181,17 +2592,71 @@ static uint32_t sys_query_information_process(kernel *k)
         if (ret) wr32(ret, 24);
         return STATUS_SUCCESS;
     }
+    if (cls == 3) { // ProcessVmCounters: VM_COUNTERS_EX (0x30 bytes on ARM32); a small, plausible working set, nothing paged out
+        uint32_t n = len < 0x30 ? len : 0x30;
+
+        if (len < 0x2c || !in_guest(buf, n)) return 0xC0000004u;
+        memset(K.cpu.mem + buf, 0, n);
+        wr32(buf + 0x00, 0x1000000); wr32(buf + 0x04, 0x1000000);     // PeakVirtualSize, VirtualSize
+        wr32(buf + 0x14, 0x400000); wr32(buf + 0x18, 0x400000);       // PeakWorkingSetSize, WorkingSetSize
+        wr32(buf + 0x20, 0x400000); wr32(buf + 0x24, 0x400000);       // QuotaPeakPagedPoolUsage... (small)
+        if (ret) wr32(ret, n);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 1) { // ProcessQuotaLimits: QUOTA_LIMITS, no quota (GlobalMemoryStatusEx takes the page file limit from it)
+        if (len < 0x20 || !in_guest(buf, 0x20)) return 0xC0000004u;
+        memset(K.cpu.mem + buf, 0, 0x20);
+        wr32(buf + 0, 0xffffffffu); wr32(buf + 4, 0xffffffffu); wr32(buf + 16, 0xffffffffu);   // paged, non-paged pool, page file limits
+        if (ret) wr32(ret, 0x20);
+        return STATUS_SUCCESS;
+    }
     if (cls == 0x18) { // ProcessSessionInformation: the session id (everything here is session 0)
         if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
         wr32(buf, 0);
         if (ret) wr32(ret, 4);
         return STATUS_SUCCESS;
     }
+    if (cls == 12) { // DefaultHardErrorMode
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, 0);
+        if (ret) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 7 || cls == 0x1e || cls == 0x1f) { // DebugPort, DebugObjectHandle, DebugFlags: nothing debugs the process
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, cls == 0x1f ? 1 : 0);                              // DebugFlags 1: not being debugged ("inherit" flag set)
+        if (ret) wr32(ret, 4);
+        return cls == 0x1e ? 0xC0000353u : STATUS_SUCCESS;            // no debug object: STATUS_PORT_NOT_SET
+    }
     if (cls == 26 || cls == 34 || cls == 36) { // Wow64Information, ExecuteFlags, Cookie: one 32-bit value
         if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
         wr32(buf, cls == 26 ? 0 : cls == 34 ? 0x22 : 0x5a17c0de);
         if (ret) wr32(ret, 4);
         return STATUS_SUCCESS;
+    }
+    if (cls == 37) { // ProcessImageInformation: SECTION_IMAGE_INFORMATION of the main image
+        char host[1024] = "";
+
+        if (len < 0x30 || !in_guest(buf, 0x30)) return 0xC0000004u;
+        for (int m = 0; m < procs[pi].nmods; m++)
+            if (procs[pi].mods[m].base == procs[pi].image_base) snprintf(host, sizeof host, "%s/%s", K.dir, procs[pi].mods[m].name);
+        fill_image_information(buf, host);
+        if (ret && in_guest(ret, 4)) wr32(ret, 0x30);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 49) { // ProcessConsoleHostProcess: basesrv requires it to be the creating process (its pid, low bits clear) when it registers the new process
+        if (len < 4 || !in_guest(buf, 4)) return 0xC0000004u;
+        wr32(buf, procs[pi].creator & ~3u);
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 23 || cls == 28 || cls == 64) { // DeviceMap, priority boost, console host process, protection: all "none" (zeroed)
+        uint32_t want = cls == 23 ? 36 : 4, n = len < want ? len : want;
+
+        if (!in_guest(buf, n)) return STATUS_ACCESS_VIOLATION;
+        memset(K.cpu.mem + buf, 0, n);
+        if (ret && in_guest(ret, 4)) wr32(ret, want);
+        return len < want ? 0xC0000004u : STATUS_SUCCESS;
     }
     fprintf(stderr, "nt-boot: NtQueryInformationProcess class %u not handled\n", cls);
     return STATUS_INVALID_INFO_CLASS;
@@ -2243,6 +2708,27 @@ static uint32_t sys_query_system_information(kernel *k)
             wr16(buf + 2, 0x0f);         // level
         }
         break;
+    case 3: // SystemTimeOfDayInformation: BootTime, CurrentTime, TimeZoneBias, TimeZoneId, BootTimeBias, SleepTimeBias (UTC)
+        need = 48;
+        if (len >= need && in_guest(buf, need)) {
+            memset(K.cpu.mem + buf, 0, need);
+            wr32(buf, rd32(KUSER + 0x14));                // BootTime: the time the system data was built
+            wr32(buf + 4, rd32(KUSER + 0x18));
+            wr32(buf + 8, rd32(KUSER + 0x14));            // CurrentTime
+            wr32(buf + 12, rd32(KUSER + 0x18));
+        }
+        break;
+    case 0x7b: // memory list counts (GlobalMemoryStatusEx reads the first ULONG as the available pages, 100 <= it <= NumberOfPhysicalPages)
+        need = 16;
+        if (len >= need && in_guest(buf, need)) {
+            memset(K.cpu.mem + buf, 0, need);
+            wr32(buf, 0x60000);          // available pages: three quarters of the 0x80000
+        }
+        break;
+    case 0x23: // SystemKernelDebuggerInformation: KernelDebuggerEnabled 0, KernelDebuggerNotPresent 1
+        need = 2;
+        if (len >= need && in_guest(buf, need)) { K.cpu.mem[buf] = 0; K.cpu.mem[buf + 1] = 1; }
+        break;
     case 9: // SystemFlagsInformation: no global debug flags
         need = 4;
         if (len >= need && in_guest(buf, need)) wr32(buf, 0);
@@ -2260,12 +2746,30 @@ static uint32_t sys_query_system_information(kernel *k)
         need = 12;
         if (len >= need && in_guest(buf, need)) memset(K.cpu.mem + buf, 0, need);
         break;
+    case 0x5a: case 0x8a: // code integrity / policy information (0x5a, 0x8a): nothing enabled, all zero
+        need = len < 8240 ? len : 8240;
+        if (len < 8 && cls == 0x5a) { need = 8; break; }
+        if (need && in_guest(buf, need)) memset(K.cpu.mem + buf, 0, need);
+        if (cls == 0x5a && need >= 8) wr32(buf, 8);       // SYSTEM_CODEINTEGRITY_INFORMATION.Length
+        if (ret && in_guest(ret, 4)) wr32(ret, cls == 0x5a ? 8 : need);
+        return STATUS_SUCCESS;
     case 0x32: // SystemRangeStart
         need = 4;
         if (len >= need && in_guest(buf, need)) wr32(buf, 0x80000000u);
         break;
     default:
         fprintf(stderr, "nt-boot: NtQuerySystemInformation class %#x (buffer %u bytes) not handled\n", cls, len);
+        if (K.trace) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    caller chain: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 12 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
         return STATUS_INVALID_INFO_CLASS;
     }
     if (ret && in_guest(ret, 4)) wr32(ret, need);
@@ -2291,22 +2795,68 @@ static uint32_t sys_query_virtual_memory(kernel *k)
         if (ret) wr32(ret, 12);
         return STATUS_SUCCESS;
     }
+    // A view of a section: the whole view is one region.
+    const sview *sv = NULL;
+    for (int i = 0; i < nsviews; i++)
+        if (sviews[i].proc == curproc && addr >= sviews[i].base && addr < sviews[i].base + sviews[i].size) sv = &sviews[i];
+    if (cls == 3) { // MemoryRegionInformation: AllocationBase, AllocationProtect, RegionType, RegionSize, CommitSize
+        uint32_t abase = sv ? sv->base : m ? m->base : (addr & ~0xfffu);
+        uint32_t rsize = sv ? sv->size : m ? m->size : 0x1000;
+        uint32_t rtype = sv ? 0x8 : m ? 0x4 : 0x1;       // MappedPageFile / MappedImage / Private
+
+        if (len < 20 || !in_guest(buf, 20)) return 0xC0000004u;
+        wr32(buf, abase);
+        wr32(buf + 4, 4);                                // PAGE_READWRITE
+        wr32(buf + 8, rtype);
+        wr32(buf + 12, rsize);
+        wr32(buf + 16, rsize);
+        if (ret && in_guest(ret, 4)) wr32(ret, 20);
+        return STATUS_SUCCESS;
+    }
     if (cls == 0) { // MemoryBasicInformation
         uint32_t page = addr & ~0xfffu, end = m ? m->base + m->size : page + 0x1000;
 
+        if (sv) end = sv->base + sv->size;
         if (len < 28 || !in_guest(buf, 28)) return 0xC0000004u;
         wr32(buf, page);                         // BaseAddress
-        wr32(buf + 4, m ? m->base : page);       // AllocationBase
+        wr32(buf + 4, sv ? sv->base : m ? m->base : page); // AllocationBase
         wr32(buf + 8, 4);                        // AllocationProtect: PAGE_READWRITE
         wr32(buf + 12, end - page);              // RegionSize
         wr32(buf + 16, 0x1000);                  // State: MEM_COMMIT
         wr32(buf + 20, 4);                       // Protect
-        wr32(buf + 24, m ? 0x1000000 : 0x20000); // Type: MEM_IMAGE or MEM_PRIVATE
+        wr32(buf + 24, sv ? 0x40000 : m ? 0x1000000 : 0x20000); // Type: MEM_MAPPED, MEM_IMAGE or MEM_PRIVATE
         if (ret) wr32(ret, 28);
         return STATUS_SUCCESS;
     }
     fprintf(stderr, "nt-boot: NtQueryVirtualMemory class %u not handled\n", cls);
     return STATUS_INVALID_INFO_CLASS;
+}
+
+// NtInitializeNlsFiles(void **base, LCID *default locale, LARGE_INTEGER *casing table size): the kernel maps locale.nls
+// (the locale and calendar data) into the process; kernelbase's initialisation fails without it. The file comes from the
+// folder with the extracted DLLs, and the default locale is en-US.
+static uint32_t sys_initialize_nls_files(kernel *k)
+{
+    uint32_t pbase = arg(0), plcid = arg(1), psize = arg(2), at;
+    char path[512];
+    size_t len;
+    uint8_t *b;
+
+    (void)k;
+    if (!in_guest(pbase, 4)) return STATUS_ACCESS_VIOLATION;
+    snprintf(path, sizeof path, "%s/locale.nls", K.dir);
+    if (!(b = slurp(path, &len))) {
+        fprintf(stderr, "nt-boot: locale.nls not found next to ntdll.dll\n");
+        return 0xC0000034u; // STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    at = guest_alloc((uint32_t)len);
+    if (!at) { free(b); return 0xC0000017u; }
+    memcpy(K.cpu.mem + at, b, len);
+    free(b);
+    wr32(pbase, at);
+    if (plcid && in_guest(plcid, 4)) wr32(plcid, 0x409);
+    if (psize && in_guest(psize, 8)) wr64(psize, len);
+    return STATUS_SUCCESS;
 }
 
 static uint32_t sys_hard_error(kernel *k)
@@ -2352,7 +2902,7 @@ static uint32_t sys_hard_error(kernel *k)
 // Time is virtual when every thread sleeps: the clock jumps to the first deadline instead of waiting.
 
 #define MAX_WAIT 16
-#define MAX_FACTORIES 16
+#define MAX_FACTORIES 64
 #define MAX_WORKERS 8
 
 enum { TS_FREE, TS_READY, TS_RUNNING, TS_BLOCKED, TS_SUSPENDED, TS_DEAD };
@@ -2369,6 +2919,7 @@ typedef struct {
     int port;                   // WK_PORT, WK_FACTORY: the completion port object
     uint32_t cap;               // WK_FACTORY: capacity (in packets) of the buffer out[0]
     uint32_t attrs;             // WK_ALPC: the receive message attributes buffer (0: none)
+    uint32_t cinfo, clen;       // WK_CONNECT of a legacy NtConnectPort: the raw connection information buffer and its length pointer
     uint32_t out[3];            // where to put the packet: WK_PORT key*, apc*, iosb*; WK_FACTORY packet*; WK_ALPC message*, length*, request id (0: any); WK_CONNECT message*, length*
     int obj;                    // the thread's own object
     int fac, fresh;             // worker thread of this factory; has not asked for work yet
@@ -2723,6 +3274,7 @@ static int thread_create(int pi, uint32_t start, uint32_t param, uint32_t stack_
 
 static uint32_t thread_id_of(int i) { return thr[i].tid; }
 static int thread_object_of(int i) { return thr[i].obj; }
+static int cur_thread(void) { return cur; }
 
 // Creation failed after the thread was built: drop every thread that points at that process.
 static void process_threads_forget(int pi)
@@ -2759,6 +3311,51 @@ static uint32_t sys_create_thread_ex(kernel *k)
     fprintf(stderr, "nt-boot: thread %#x created in process %#x, start %#x(%#x)%s\n", thr[i].tid, procs[pi].pid, arg(4), arg(5),
             (arg(6) & 1) ? " suspended" : "");
     return STATUS_SUCCESS;
+}
+
+// NtWriteVirtualMemory / NtReadVirtualMemory(process, base, buffer, size, bytes *): copy between this process and another one.
+static uint32_t vm_copy(int write)
+{
+    int pi = process_of_handle(arg(0));
+    uint32_t base = arg(1), buf = arg(2), n = arg(3);
+
+    if (pi < 0) return STATUS_INVALID_HANDLE;
+    if (!procs[pi].mem || !in_guest(base, n) || !in_guest(buf, n)) return 0xC0000005u;
+    if (write) memmove(procs[pi].mem + base, K.cpu.mem + buf, n);
+    else memmove(K.cpu.mem + buf, procs[pi].mem + base, n);
+    if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), n);
+    return STATUS_SUCCESS;
+}
+static uint32_t sys_write_virtual_memory(kernel *k) { (void)k; return vm_copy(1); }
+static uint32_t sys_read_virtual_memory(kernel *k) { (void)k; return vm_copy(0); }
+
+// NtOpenProcess(handle *, access, OBJECT_ATTRIBUTES *, CLIENT_ID *): csrss opens the process a client just created.
+static uint32_t sys_open_process(kernel *k)
+{
+    uint32_t cid = arg(3), pid, tid;
+
+    (void)k;
+    if (!in_guest(cid, 8)) return STATUS_ACCESS_VIOLATION;
+    pid = rd32(cid); tid = rd32(cid + 4);
+    if (!pid && tid) {                               // only a thread id: its process
+        for (int i = 0; i < MAX_THREADS; i++)
+            if (thr[i].state != TS_FREE && thr[i].tid == tid) pid = procs[thr[i].proc].pid;
+    }
+    for (int pi = 0; pi < nprocs; pi++)
+        if (procs[pi].pid == pid && procs[pi].obj >= 0) return put_handle(arg(0), procs[pi].obj);
+    return 0xC000000Bu;                              // STATUS_INVALID_CID
+}
+
+// NtOpenThread(handle *, access, OBJECT_ATTRIBUTES *, CLIENT_ID *)
+static uint32_t sys_open_thread(kernel *k)
+{
+    uint32_t cid = arg(3);
+
+    (void)k;
+    if (!in_guest(cid, 8)) return STATUS_ACCESS_VIOLATION;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (thr[i].state != TS_FREE && thr[i].tid == rd32(cid + 4)) return put_handle(arg(0), thread_object_of(i));
+    return 0xC000000Bu;
 }
 
 // NtResumeThread(handle, previous suspend count *)
@@ -2831,6 +3428,31 @@ static uint32_t sys_query_information_thread(kernel *k)
 
     (void)k;
     if (i < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) == 12) {                                                  // ThreadAmILastThread: ULONG, 1 when no other thread of the process lives
+        int others = 0;
+
+        if (arg(3) < 4) return 0xC0000004u;
+        if (!in_guest(buf, 4)) return STATUS_ACCESS_VIOLATION;
+        for (int j = 0; j < MAX_THREADS; j++)
+            if (j != i && thr[j].proc == thr[i].proc && thr[j].state != TS_DEAD && thr[j].state != TS_FREE) others = 1;
+        wr32(buf, !others);
+        if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 4);
+        return STATUS_SUCCESS;
+    }
+    if (arg(1) == 0x14) {                                                // ThreadIsTerminated: ULONG
+        if (arg(3) < 4) return 0xC0000004u;
+        if (!in_guest(buf, 4)) return STATUS_ACCESS_VIOLATION;
+        wr32(buf, thr[i].state == TS_DEAD);
+        if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 4);
+        return STATUS_SUCCESS;
+    }
+    if (arg(1) == 1) {                                                   // ThreadTimes: KERNEL_USER_TIMES (creation, exit, kernel, user)
+        if (arg(3) < 0x20) return 0xC0000004u;
+        if (!in_guest(buf, 0x20)) return STATUS_ACCESS_VIOLATION;
+        memset(K.cpu.mem + buf, 0, 0x20);                                // CPU time is not accounted: all zero
+        if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 0x20);
+        return STATUS_SUCCESS;
+    }
     if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
     if (arg(3) < 0x1c) return 0xC0000004u;                               // STATUS_INFO_LENGTH_MISMATCH
     if (!in_guest(buf, 0x1c)) return STATUS_ACCESS_VIOLATION;
@@ -3045,6 +3667,23 @@ static uint32_t sys_release_worker_factory_worker(kernel *k)
     return STATUS_SUCCESS;
 }
 
+static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout);
+
+// WORKER_FACTORY_DEFERRED_WORK { PORT_MESSAGE *AlpcSendMessage; HANDLE AlpcSendMessagePort; ULONG AlpcSendMessageFlags;
+// ULONG Flags }. TpCallbackSendAlpcMessageOnCompletion (rpcrt4 uses it for the reply to an RPC request) leaves the
+// message there; the kernel sends it when the worker comes back for more work.
+static void worker_deferred_send(uint32_t def)
+{
+    uint32_t msg, port, flags;
+
+    if (!def || !in_guest(def, 16)) return;
+    msg = rd32(def); port = rd32(def + 4); flags = rd32(def + 8);
+    if (!msg) return;
+    if (K.trace) fprintf(stderr, "nt-boot: deferred ALPC send tid %#x port %#x flags %#x msg %#x\n", thr[cur].tid, port, flags, msg);
+    memset(K.cpu.mem + def, 0, 16);
+    alpc_send_wait_receive(port, flags, msg, 0, 0, 0, 0);
+}
+
 // NtWaitForWorkViaWorkerFactory(handle, packets *, capacity, packets returned *, deferred work *): a worker asks for its next packet.
 static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
 {
@@ -3052,6 +3691,7 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
 
     (void)k;
     if (fi < 0) return STATUS_INVALID_HANDLE;
+    worker_deferred_send(arg(4));
     thr[cur].fresh = 0;
     thr[cur].cap = arg(2);
     if (!ioq_count(objs[facs[fi].port].q) && facs[fi].credits) {      // a release is waiting: an empty packet
@@ -3077,7 +3717,7 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
 #define ALPC_REQUEST 1
 #define ALPC_REPLY 2
 #define ALPC_SYNC_REQUEST 0x20000
-typedef struct { uint16_t type, len; uint32_t pid, tid, id; int from; uint8_t data[ALPC_DATA]; } amsg;
+typedef struct { uint16_t type, len; uint32_t pid, tid, id; int from; uint32_t vobj, vsize; uint8_t data[ALPC_DATA]; } amsg;   // vobj: section object + 1 of a data view (0 none)
 typedef struct {
     int kind;                          // 0 not a port, 1 connection, 2 server communication, 3 client communication
     int peer;                          // communication ports: the other end
@@ -3085,6 +3725,8 @@ typedef struct {
     int comp;                          // associated IO completion port object, -1 none
     uint32_t key;                      // its completion key
     uint32_t ctx;                      // server communication ports: the PortContext given to NtAlpcAcceptConnectPort
+    uint32_t vbase, vsize;             // client ports (legacy connect): where the client's view was mapped in the server
+    int responder;                     // client ports: the kernel answers requests itself (rpc_respond), nobody serves the port
     amsg q[ALPC_QMAX];
     unsigned head, n;
 } alpcp;
@@ -3133,6 +3775,33 @@ static void alpc_write_context(uint8_t *mem, uint32_t attrs, const amsg *m)
     memcpy(mem + attrs + 4, &valid, 4);
 }
 
+// The data view attribute (ALPC_DATA_VIEW_ATTR: Flags, SectionHandle, ViewBase, ViewSize; 16 bytes), after the security attribute
+// when that one is allocated. Written for a connection request that carries a client view, mapped into the receiver's process.
+// csrss refuses a connection that arrives without it.
+static void alpc_write_view(int ti, uint32_t attrs, const amsg *m)
+{
+    uint8_t *mem = thread_mem(ti);
+    uint32_t alloc, valid, off = 8, base, size = m->vsize;
+    object *o;
+
+    if (!m->vobj || !attrs || attrs + 8 > GUEST_SIZE) return;
+    memcpy(&alloc, mem + attrs, 4);
+    if (!(alloc & 0x40000000u)) return;
+    if (alloc & 0x80000000u) off += 12;
+    if (attrs + off + 16 > GUEST_SIZE) return;
+    o = &objs[m->vobj - 1];
+    if (!size) size = (uint32_t)o->size;
+    if (!(base = map_shared_into(thr[ti].proc, o, size))) return;
+    if (m->from >= 0) { ap[m->from].vbase = base; ap[m->from].vsize = size; }
+    memset(mem + attrs + off, 0, 16);
+    memcpy(mem + attrs + off + 8, &base, 4);
+    memcpy(mem + attrs + off + 12, &size, 4);
+    memcpy(&valid, mem + attrs + 4, 4);
+    valid |= 0x40000000u;
+    memcpy(mem + attrs + 4, &valid, 4);
+    if (K.trace) fprintf(stderr, "nt-boot: ALPC data view: section object %d mapped at %#x size %#x in pid %#x\n", m->vobj - 1, base, size, procs[thr[ti].proc].pid);
+}
+
 static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs, const amsg *m)
 {
     uint8_t *mem = thread_mem(i);
@@ -3144,6 +3813,7 @@ static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs,
         if (cap && cap < total) return 0xC0000023u;
         memcpy(mem + lenp, &total, 4);
     }
+    if (K.trace) fprintf(stderr, "nt-boot: ALPC deliver to tid %#x at %#x: type %u len %u id %u client %#x.%#x\n", thr[i].tid, buf, m->type, m->len, m->id, m->pid, m->tid);
     memset(mem + buf, 0, ALPC_HDR);
     memcpy(mem + buf, &m->len, 2);
     { uint16_t t16 = (uint16_t)total; memcpy(mem + buf + 2, &t16, 2); }
@@ -3153,6 +3823,7 @@ static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs,
     memcpy(mem + buf + 16, &m->id, 4);
     memcpy(mem + buf + ALPC_HDR, m->data, m->len);
     alpc_write_context(mem, attrs, m);
+    alpc_write_view(i, attrs, m);
     return 0;
 }
 
@@ -3226,6 +3897,107 @@ static int alpc_pop(int po, amsg *m)
 }
 
 // NtAlpcCreatePort(handle *, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *)
+// NtDeviceIoControlFile(handle, event, apc, apc context, IO_STATUS_BLOCK *, code, in, in len, out, out len). Only the console
+// driver (\\Device\\ConDrv, a handle with nothing behind it) is accepted: every code succeeds and returns no data.
+static uint32_t sys_device_io_control_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->fd < 0 && (!strcasecmp(o->name, "\\Device\\CNG") || !strcasecmp(o->name, "\\Device\\KsecDD"))) { // CNG: answer every code with random bytes (the contract of each code is not decoded)
+        uint32_t out = arg(8), olen = arg(9);
+
+        fprintf(stderr, "nt-boot: \\Device\\CNG ioctl %#x (in %u, out %u bytes) answered with random data\n", arg(5), arg(7), olen);
+        if (olen && in_guest(out, olen))
+            for (uint32_t i = 0; i < olen; i++) K.cpu.mem[out + i] = (uint8_t)random();
+        put_iosb(arg(4), STATUS_SUCCESS, olen);
+        return STATUS_SUCCESS;
+    }
+    if (o->fd >= 0 || strncasecmp(o->name, "\\Device\\ConDrv", 14)) return STATUS_NOT_IMPLEMENTED;
+    put_iosb(arg(4), STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
+// NtCreateNamedPipeFile(handle *, access, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, share, disposition, options, ...): a pipe server end is
+// a virtual file under \\Device\\NamedPipe; nobody connects to it (no client program talks over a pipe here).
+static uint32_t sys_create_named_pipe_file(kernel *k)
+{
+    char path[384];
+    uint32_t st = oa_path(arg(2), path, sizeof path);
+
+    (void)k;
+    if (st) return st;
+    fprintf(stderr, "nt-boot: NtCreateNamedPipeFile \"%s\"\n", path);
+    if (!strncasecmp(path, "\\??\\PIPE\\", 8)) {                       // the DOS device name of \\Device\\NamedPipe
+        char moved[384];
+
+        snprintf(moved, sizeof moved, "\\Device\\NamedPipe\\%s", path + 8);
+        snprintf(path, sizeof path, "%s", moved);
+    }
+    return file_open(path, 3, 0, arg(1), arg(0), arg(3));
+}
+
+// NtFsControlFile(handle, event, apc, apc context, IO_STATUS_BLOCK *, code, in, in len, out, out len). On a pipe server end
+// FSCTL_PIPE_LISTEN stays pending for good (no client comes); the other codes succeed with no data.
+static uint32_t sys_fs_control_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->fd >= 0 || strncasecmp(o->name, "\\Device\\NamedPipe", 17)) return STATUS_NOT_IMPLEMENTED;
+    if (arg(5) == 0x110008u) {                                          // FSCTL_PIPE_LISTEN
+        put_iosb(arg(4), 0x103u, 0);
+        return 0x103u;                                                  // STATUS_PENDING
+    }
+    fprintf(stderr, "nt-boot: NtFsControlFile on the pipe \"%s\": code %#x accepted\n", o->name, arg(5));
+    put_iosb(arg(4), STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
+// NtSetDefaultHardErrorPort(port): there is no hard-error server; csrss registers itself and the call is accepted.
+static uint32_t sys_set_default_hard_error_port(kernel *k)
+{
+    (void)k;
+    return ob_from_handle(arg(0)) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+// NtQueryDebugFilterState(component, level): FALSE, so DbgPrint output is dropped before it raises an exception.
+static uint32_t sys_query_debug_filter_state(kernel *k) { (void)k; return 0; }
+
+// NtQuerySystemTime(LARGE_INTEGER *): the system time of the KUSER data (the clock is virtual and does not move on its own).
+static uint32_t sys_query_system_time(kernel *k)
+{
+    (void)k;
+    if (!in_guest(arg(0), 8)) return STATUS_ACCESS_VIOLATION;
+    wr32(arg(0), rd32(KUSER + 0x14));
+    wr32(arg(0) + 4, rd32(KUSER + 0x18));
+    return STATUS_SUCCESS;
+}
+
+// NtQuerySecurityObject(handle, SecurityInformation, descriptor, length, return length *): every object has the same
+// self-relative descriptor: owner and group SYSTEM, a DACL that gives Everyone full access (72 bytes).
+static uint32_t sys_query_security_object(kernel *k)
+{
+    static const uint8_t sd[72] = {
+        1, 0, 0x04, 0x80,  0x14, 0, 0, 0,  0x20, 0, 0, 0,  0, 0, 0, 0,  0x2c, 0, 0, 0,   // revision, control, owner, group, sacl, dacl offsets
+        1, 1, 0, 0, 0, 0, 0, 5, 0x12, 0, 0, 0,                                              // owner S-1-5-18
+        1, 1, 0, 0, 0, 0, 0, 5, 0x12, 0, 0, 0,                                              // group S-1-5-18
+        2, 0, 28, 0, 1, 0, 0, 0,                                                            // ACL: revision 2, size 28, one ACE
+        0, 0, 20, 0, 0, 0, 0, 0x10,                                                         // ACCESS_ALLOWED_ACE with GENERIC_ALL
+        1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,                                                 // Everyone S-1-1-0
+    };
+
+    (void)k;
+    if (!ob_from_handle(arg(0))) return STATUS_INVALID_HANDLE;
+    if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), sizeof sd);
+    if (arg(3) < sizeof sd) return 0xC0000023u;                    // STATUS_BUFFER_TOO_SMALL
+    if (!in_guest(arg(2), sizeof sd)) return STATUS_ACCESS_VIOLATION;
+    memcpy(K.cpu.mem + arg(2), sd, sizeof sd);
+    return STATUS_SUCCESS;
+}
+
 static uint32_t sys_alpc_create_port(kernel *k)
 {
     uint32_t st = ob_create(1, OB_PORT, "NtAlpcCreatePort");
@@ -3234,6 +4006,22 @@ static uint32_t sys_alpc_create_port(kernel *k)
     (void)k;
     if (o && ap[o - objs].kind == 0) alpc_new((int)(o - objs), 1);
     return st;
+}
+
+// NtAlpcQueryInformation(port, class, buffer, length, return length *): class 0 AlpcBasicInformation {Flags, SequenceNo, PortContext}.
+static uint32_t sys_alpc_query_information(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t buf = arg(2), len = arg(3), ret = arg(4);
+
+    (void)k;
+    if (!o || o->type != OB_PORT) return STATUS_INVALID_HANDLE;
+    if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
+    if (len < 12 || !in_guest(buf, 12)) return 0xC0000004u;
+    memset(K.cpu.mem + buf, 0, 12);
+    wr32(buf + 8, ap[o - objs].ctx);
+    if (ret && in_guest(ret, 4)) wr32(ret, 12);
+    return STATUS_SUCCESS;
 }
 
 // NtAlpcSetInformation(port, class, info, length): class 2 associates the port with an IO completion port
@@ -3259,21 +4047,108 @@ static uint32_t sys_alpc_set_information(kernel *k)
 // NtAlpcConnectPort(handle *, UNICODE_STRING *name, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, flags,
 // server sid, PORT_MESSAGE *connection message, ULONG *buffer length, out attrs, in attrs, timeout *).
 // Queues the connection request and blocks until the server accepts or refuses it.
-static uint32_t sys_alpc_connect_port(kernel *k)
+static uint32_t rd32_buf(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
+static void wr32_buf(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
+
+// ---- the RPC server the kernel plays ------------------------------------------------------------
+// wininit reaches LSA through \RPC Control\lsapolicylookup (sechost!LsaLookupManageSidNameMapping). lsass.exe is not
+// running, so nt-boot answers the RPC itself. Only the calls wininit makes are known; the rest are logged.
+static int rpc_port_known(const char *name) { return strcasecmp(name, "lsapolicylookup") == 0; }
+
+// Build the answer to the message `m` of a client of such a port into `r`. 0: answered, else nothing to say.
+static int rpc_respond(const amsg *m, amsg *r)
 {
-    uint32_t ph = arg(0), name = arg(1), msg = arg(6), st;
+    char line[1024], *q = line;
+
+    for (unsigned i = 0; i < m->len && i < 200; i++) q += snprintf(q, 4, " %02x", m->data[i]);
+    fprintf(stderr, "nt-boot: RPC request (%u bytes):%s\n", m->len, line);
+    if (K.trace) {
+        char b[160];
+        uint32_t fp = K.cpu.r[11];
+
+        fprintf(stderr, "    asked by: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+        for (int d = 0; d < 12 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+            fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+            if (rd32(fp) <= fp) break;
+            fp = rd32(fp);
+        }
+    }
+    memset(r, 0, sizeof *r);
+    r->type = ALPC_REPLY;
+    r->id = m->id;
+    if (rd32_buf(m->data) == 0 && m->len >= 16) {
+        // LRPC request (type 0, flags at +8, call id at +12): the answer is a response (type 3, rpcrt4's 0x2fe28 checks the type,
+        // the call id and a length of at least 0x18 data bytes) whose stub data starts at +24: here a single NTSTATUS, 0.
+        r->len = 28;
+        wr32_buf(r->data, 3);
+        wr32_buf(r->data + 12, rd32_buf(m->data + 12));
+        wr32_buf(r->data + 24, 0);
+        fprintf(stderr, "nt-boot: RPC call id %u answered with status 0\n", rd32_buf(m->data + 12));
+        return 0;
+    }
+    r->len = m->len;                                            // bind: the same bytes come back and rpcrt4 takes them as accepted
+    memcpy(r->data, m->data, m->len);
+    return 0;
+}
+
+// The Security Reference Monitor port (\\SeRmCommandPort): lsass sends its commands (RmComponentTestCommand and the like) and waits
+// for the answer. The message layout is not decoded: log it and answer with the same bytes and status 0 in the first dword after the
+// PORT_MESSAGE header's own fields (data offset 0).
+static int srm_respond(const amsg *m, amsg *r)
+{
+    char line[1024], *q = line;
+
+    for (unsigned i = 0; i < m->len && i < 120; i++) q += snprintf(q, 4, " %02x", m->data[i]);
+    fprintf(stderr, "nt-boot: SRM request (%u bytes):%s\n", m->len, line);
+    memset(r, 0, sizeof *r);
+    r->type = ALPC_REPLY;
+    r->id = m->id;
+    r->len = m->len;
+    memcpy(r->data, m->data, m->len);
+    return 0;
+}
+
+static uint32_t alpc_connect_impl(uint32_t name)
+{
+    uint32_t ph = arg(0), msg = arg(6), st;
     char path[192];
     int server, c;
     amsg m;
     thread *t = &thr[cur];
 
-    (void)k;
     if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
     ustr_read(name, path, sizeof path);
     server = ob_find(path);
     fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
     alpc_dump("connect", msg, arg(4));
-    if (server < 0 || ap[server].kind != 1) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (server < 0 && strncasecmp(path, "\\RPC Control\\", 13) == 0 && rpc_port_known(path + 13)) {
+        // An RPC server the kernel plays (lsass.exe is not running): accept at once, answer the requests in rpc_respond().
+        int sp;
+
+        if ((c = ob_add(OB_PORT, "", NULL)) < 0 || (sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+        alpc_new(c, 3);
+        alpc_new(sp, 2);
+        ap[c].peer = sp;
+        ap[sp].peer = c;
+        ap[c].responder = 1;
+        if ((st = put_handle(ph, c))) return st;
+        fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\": RPC port played by the kernel, connection accepted\n", path);
+        return STATUS_SUCCESS;
+    }
+    if (server < 0 || ap[server].kind != 1) {
+        if (K.trace) {                                   // who asked: the r11 frame chain (push {r11, lr}; mov r11, sp)
+            uint32_t fp = K.cpu.r[11];
+            char b[160];
+
+            fprintf(stderr, "    caller chain: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 40 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
     if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
     alpc_new(c, 3);
     if ((st = put_handle(ph, c))) return st;
@@ -3285,52 +4160,243 @@ static uint32_t sys_alpc_connect_port(kernel *k)
     t->deadline = deadline_from(arg(10));
     t->state = TS_BLOCKED;
     t->wait = WK_CONNECT;
+    t->cinfo = t->clen = 0;
     t->port = c;
     t->out[0] = msg; t->out[1] = arg(7); t->out[2] = 0;
     alpc_post(server, &m);
     return SVC_BLOCKED;
 }
 
+static uint32_t sys_alpc_connect_port(kernel *k) { (void)k; return alpc_connect_impl(arg(1)); }
+
+// NtAlpcConnectPortEx: the port name comes from the OBJECT_ATTRIBUTES (ObjectName at +8) of the connection port.
+static uint32_t sys_alpc_connect_port_ex(kernel *k)
+{
+    (void)k;
+    if (!in_guest(arg(1), 12)) return STATUS_ACCESS_VIOLATION;
+    return alpc_connect_impl(rd32(arg(1) + 8));
+}
+
 // NtAlpcAcceptConnectPort(handle *, connection port, flags, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, context,
 // PORT_MESSAGE *connection request (also the reply), message attrs, accept).
-static uint32_t sys_alpc_accept_connect_port(kernel *k)
+static uint32_t rd32_buf_of(const uint8_t *mem, uint32_t a) { uint32_t v; memcpy(&v, mem + a, 4); return v; }
+
+static uint32_t alpc_accept(object *cp, uint32_t outh, uint32_t pctx, uint32_t reqmsg, int accept)
 {
-    object *cp = ob_from_handle(arg(1));
-    uint32_t reqmsg = arg(6), st;
+    uint32_t st;
     int client = -1, sp, ci = -1;
     uint32_t id = reqmsg && in_guest(reqmsg, ALPC_HDR) ? rd32(reqmsg + 0x10) : 0;
 
-    (void)k;
     if (!cp || cp->type != OB_PORT || ap[cp - objs].kind != 1) return STATUS_INVALID_HANDLE;
     for (unsigned i = 0; i < 32; i++) if (id && alpc_pend[i].id == id) { client = alpc_pend[i].client; alpc_pend[i].id = 0; break; }
+    if (K.trace && reqmsg && in_guest(reqmsg, 0x40)) {
+        fprintf(stderr, "nt-boot: ALPC accept %u reply message at %#x, data length %u:", id, reqmsg, rd32(reqmsg) & 0xffff);
+        for (unsigned i = 0; i < 0x28; i++) fprintf(stderr, " %02x", K.cpu.mem[reqmsg + ALPC_HDR + i]);
+        fputc('\n', stderr);
+    }
     if (client < 0) return 0xC000000Du;                                  // STATUS_INVALID_PARAMETER
     for (int i = 0; i < MAX_THREADS; i++)
         if (thr[i].state == TS_BLOCKED && thr[i].wait == WK_CONNECT && thr[i].port == client) { ci = i; break; }
-    if (arg(8) & 0xff) {
+    if (accept) {
         amsg reply;
 
         if ((sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
         alpc_new(sp, 2);
         ap[sp].peer = client;
         ap[sp].parent = (int)(cp - objs);
-        ap[sp].ctx = arg(5);                                             // PortContext, handed back with every request
+        ap[sp].ctx = pctx;                                             // PortContext, handed back with every request
         ap[client].peer = sp;
         ap[sp].comp = ap[cp - objs].comp;                                // communication ports report to the same completion port
         ap[sp].key = ap[cp - objs].key;
-        if ((st = put_handle(arg(0), sp))) return st;
+        if ((st = put_handle(outh, sp))) return st;
         fprintf(stderr, "nt-boot: ALPC accepted connection %u: server port %d, client port %d\n", id, sp, client);
         if (ci >= 0) {
             alpc_read(reqmsg, &reply);
             reply.type = 0;
             alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], 0, &reply);    // the reply data returns in the client's connection message
+            if (thr[ci].cinfo && thr[ci].clen) {                             // legacy connect: raw bytes in the connection information buffer
+                uint8_t *cm = thread_mem(ci);
+                uint32_t cap = rd32_buf_of(cm, thr[ci].clen), n = reply.len < cap ? reply.len : cap;
+
+                if (n && thr[ci].cinfo + n <= GUEST_SIZE) memcpy(cm + thr[ci].cinfo, reply.data, n);
+                if (thr[ci].clen + 4 <= GUEST_SIZE) memcpy(cm + thr[ci].clen, &n, 4);
+            }
+            if (thr[ci].attrs && ap[client].vbase) {                         // legacy connect: ViewRemoteBase of the client view, and the server view
+                uint8_t *cm = thread_mem(ci);
+
+                if (thr[ci].attrs + 0x18 <= GUEST_SIZE) memcpy(cm + thr[ci].attrs + 0x14, &ap[client].vbase, 4);
+                // The server view (REMOTE_PORT_VIEW: Length, ViewSize, ViewBase) is where the section sits in the server: ntdll keeps it in
+                // PEB.CsrServerReadOnlySharedMemoryBase and kernelbase rebases BaseStaticServerData with it.
+                if (thr[ci].out[2] && thr[ci].out[2] + 12 <= GUEST_SIZE && rd32_buf_of(cm, thr[ci].out[2]) >= 12) {
+                    uint32_t vs = ap[client].vsize ? ap[client].vsize : rd32_buf_of(cm, thr[ci].attrs + 0xc);
+
+                    memcpy(cm + thr[ci].out[2] + 4, &vs, 4);
+                    memcpy(cm + thr[ci].out[2] + 8, &ap[client].vbase, 4);
+                }
+            }
             wake(ci, STATUS_SUCCESS);
         }
     } else {
         fprintf(stderr, "nt-boot: ALPC refused connection %u\n", id);
+        if (K.trace) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    refused by: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 12 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
         if (ci >= 0) wake(ci, 0xC0000041u);                              // STATUS_PORT_CONNECTION_REFUSED
     }
     return STATUS_SUCCESS;
 }
+
+static uint32_t sys_alpc_accept_connect_port(kernel *k)
+{
+    (void)k;
+    return alpc_accept(ob_from_handle(arg(1)), arg(0), arg(5), arg(6), (int)(arg(8) & 0xff));
+}
+
+static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout);
+
+// -- legacy LPC (NtConnectPort and friends) on the same queues. The connect information is raw bytes (no PORT_MESSAGE
+// header), carried as the data of the connection request. The connection port is not an argument of the accept: the
+// client port remembers it in `parent`. The accept already wakes the client, so NtCompleteConnectPort does nothing.
+
+// NtConnectPort(handle *, name, security QoS, client view, server view, max message length *, connect info, info length *)
+static uint32_t sys_connect_port(kernel *k)
+{
+    uint32_t ph = arg(0), name = arg(1), info = arg(6), lenp = arg(7), st;
+    char path[192];
+    int server, c;
+    amsg m;
+    thread *t = &thr[cur];
+
+    (void)k;
+    if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
+    ustr_read(name, path, sizeof path);
+    server = ob_find(path);
+    fprintf(stderr, "nt-boot: NtConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
+    if (server < 0 && strcasecmp(path, "\\SeRmCommandPort") == 0) {
+        // The Security Reference Monitor lives in the kernel: accept lsass' connection at once and answer its commands in srm_respond().
+        int sp;
+
+        if ((c = ob_add(OB_PORT, "", NULL)) < 0 || (sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+        alpc_new(c, 3);
+        alpc_new(sp, 2);
+        ap[c].peer = sp;
+        ap[sp].peer = c;
+        ap[c].responder = 2;
+        if ((st = put_handle(ph, c))) return st;
+        if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0x100);       // lsass compares it with 0x100 (lsass.exe+0x4724)
+        if (K.trace) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    caller chain: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 8 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
+        fprintf(stderr, "nt-boot: NtConnectPort \"%s\": SRM played by the kernel, connection accepted\n", path);
+        return STATUS_SUCCESS;
+    }
+    if (server < 0 || ap[server].kind != 1) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+    alpc_new(c, 3);
+    ap[c].parent = server;
+    if ((st = put_handle(ph, c))) return st;
+    // MaximumMessageLength out value: the real smss accepts the connection only when it is 0x110 (the length csrss created its
+    // SbApiPort with, as the caller compares it), so report that.
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0x110);
+    memset(&m, 0, sizeof m);
+    m.pid = procs[curproc].pid;
+    m.tid = rd32(K.cpu.tpidrurw + 0x24);
+    if (info && lenp && in_guest(lenp, 4)) {
+        uint32_t n = rd32(lenp);
+
+        if (n > ALPC_DATA) n = ALPC_DATA;
+        if (n && in_guest(info, n)) { memcpy(m.data, K.cpu.mem + info, n); m.len = (uint16_t)n; }
+    }
+    // Client view (PORT_VIEW: Length, SectionHandle, SectionOffset, ViewSize, ViewBase, ViewRemoteBase): the kernel maps the
+    // section into the client (ViewBase) and into the server (ViewRemoteBase, set when the server accepts).
+    if (arg(3) && in_guest(arg(3), 0x18) && rd32(arg(3)) >= 0x18 && rd32(arg(3) + 4)) {
+        object *so = ob_from_handle(rd32(arg(3) + 4));
+
+        if (so && so->type == OB_SECTION && !so->image) {
+            uint32_t size = rd32(arg(3) + 0xc) ? rd32(arg(3) + 0xc) : (uint32_t)so->size;
+
+            if (map_shared_section(so, arg(3) + 0x10, arg(3) + 0xc, size) == STATUS_SUCCESS) {
+                m.vobj = (uint32_t)(so - objs) + 1;
+                m.vsize = size;
+            }
+        }
+    }
+    t->attrs = arg(3);                                                   // where accept reports the server's base
+    if (K.trace) {
+        fprintf(stderr, "nt-boot: NtConnectPort info %#x length ptr %#x -> %u bytes, client view %#x server view %#x:", info, lenp, m.len, arg(3), arg(4));
+        for (unsigned i = 0; i < m.len && i < 48; i++) fprintf(stderr, " %02x", m.data[i]);
+        fprintf(stderr, "\n");
+    }
+    m.type = ALPC_CONNECTION_REQUEST;
+    m.id = ++alpc_msgid;
+    m.from = c;
+    alpc_pend_add(m.id, c);
+    t->deadline = NT_FOREVER;
+    t->state = TS_BLOCKED;
+    t->wait = WK_CONNECT;
+    t->port = c;
+    t->cinfo = info; t->clen = lenp;
+    t->out[0] = 0; t->out[1] = 0; t->out[2] = arg(4);                    // out[2]: the REMOTE_PORT_VIEW the accept fills in
+    alpc_post(server, &m);
+    return SVC_BLOCKED;
+}
+
+// NtListenPort(port, connection request message *): lsass listens on \\SeLsaCommandPort for the Security Reference Monitor, which
+// connects to it from the kernel. The SRM is played by nt-boot, so a connection request (no data) is handed over at once.
+static uint32_t sys_listen_port(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    int c;
+    amsg m;
+
+    (void)k;
+    if (!o || o->type != OB_PORT || ap[o - objs].kind != 1) return STATUS_INVALID_HANDLE;
+    if ((c = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+    alpc_new(c, 3);
+    ap[c].parent = (int)(o - objs);
+    memset(&m, 0, sizeof m);
+    m.type = ALPC_CONNECTION_REQUEST;
+    m.id = ++alpc_msgid;
+    m.from = c;
+    alpc_pend_add(m.id, c);
+    fprintf(stderr, "nt-boot: NtListenPort \"%s\": the SRM connects (request %u)\n", o->name, m.id);
+    return alpc_deliver(cur, arg(1), 0, 0, &m);
+}
+
+// NtAcceptConnectPort(handle *, port context, connection request, accept, server view, client view)
+static uint32_t sys_accept_connect_port(kernel *k)
+{
+    uint32_t req = arg(2), id = req && in_guest(req, ALPC_HDR) ? rd32(req + 0x10) : 0;
+    int cp = -1;
+
+    (void)k;
+    for (unsigned i = 0; i < 32; i++) if (id && alpc_pend[i].id == id) { cp = ap[alpc_pend[i].client].parent; break; }
+    if (cp < 0) return 0xC000000Du;
+    return alpc_accept(&objs[cp], arg(0), arg(1), req, (int)(arg(3) & 0xff));
+}
+
+static uint32_t sys_complete_connect_port(kernel *k) { (void)k; return ob_from_handle(arg(0)) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE; }
+
+// NtRequestWaitReplyPort(port, request, reply): a synchronous request. NtRequestPort: a datagram. NtReplyPort(port, reply).
+static uint32_t sys_request_wait_reply_port(kernel *k) { (void)k; return alpc_send_wait_receive(arg(0), ALPC_SYNC_REQUEST, arg(1), arg(2), 0, 0, 0); }
+static uint32_t sys_request_port(kernel *k) { (void)k; return alpc_send_wait_receive(arg(0), 0, arg(1), 0, 0, 0, 0); }
+static uint32_t sys_reply_port(kernel *k) { (void)k; return alpc_send_wait_receive(arg(0), 0, arg(1), 0, 0, 0, 0); }
 
 // NtAlpcOpenSenderProcess(handle *, port, client id, flags, desired access): a process handle for the sender of a
 // received message. The thread pool opens the sender of every connection request and refuses the connection when it
@@ -3356,15 +4422,13 @@ static uint32_t sys_alpc_open_sender_process(kernel *k)
 // NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length, receive attrs, timeout).
 // A send on a client port is a request (ALPC_SYNC_REQUEST: wait for its reply); on a server port it is a reply.
 // A receive message takes the next queued message or blocks.
-static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
+static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout)
 {
-    object *o = ob_from_handle(arg(0));
-    uint32_t flags = arg(1), send = arg(2), recv = arg(4), lenp = arg(5);
+    object *o = ob_from_handle(handle);
     thread *t = &thr[cur];
     int po;
     amsg m;
 
-    (void)k;
     if (!o || o->type != OB_PORT || !ap[o - objs].kind) return STATUS_INVALID_HANDLE;
     po = (int)(o - objs);
     alpc_dump(send ? "send" : "receive", send, flags);
@@ -3376,21 +4440,51 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
             m.from = po;
             wr32(send + 0x10, m.id);
             if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
+            if (ap[po].responder) {                                      // the kernel plays the server: answer at once
+                amsg r;
+
+                if ((ap[po].responder == 2 ? srm_respond(&m, &r) : rpc_respond(&m, &r)) == 0 && recv) {
+                    uint32_t st = alpc_deliver(cur, recv, lenp, attrs, &r);
+
+                    return st ? st : STATUS_SUCCESS;
+                }
+                return STATUS_SUCCESS;
+            }
             alpc_post(ap[po].peer, &m);
+            if (also_ti >= 0 && !also_msgid && m.len >= 28 && rd32_buf(m.data) == 3) {
+                // smss tells csrss about the process it just created (SbCreateProcess: process and thread handle, client id, entry
+                // point, image information). The -a program was created behind smss's back: send the same message for it, copied
+                // with its own handles and ids, then let it run. csrss's answer to it is dropped.
+                amsg m2 = m;
+
+                wr32_buf(m2.data + 12, also_ph); wr32_buf(m2.data + 16, also_th);
+                wr32_buf(m2.data + 20, also_pid); wr32_buf(m2.data + 24, also_tid);
+                wr32_buf(m2.data + 28, also_entry);
+                m2.id = ++alpc_msgid;
+                also_msgid = m2.id;
+                alpc_post(ap[po].peer, &m2);
+                fprintf(stderr, "nt-boot: -a: SbCreateProcess for process %#x sent to csrss; its thread starts when csrss answers\n", also_pid);
+            }
             if (flags & ALPC_SYNC_REQUEST) {
                 alpc_pend_add(m.id, po);                                 // the reply comes back by message id
-                t->deadline = deadline_from(arg(7));
+                t->deadline = deadline_from(timeout);
                 t->state = TS_BLOCKED;
                 t->wait = WK_ALPC;
                 t->port = po;
-                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id; t->attrs = arg(6);
+                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id; t->attrs = attrs;
                 return SVC_BLOCKED;
             }
         } else if (ap[po].kind == 2) {                                   // reply from the server
             m.type = ALPC_REPLY;
             alpc_pend_take(m.id);
             if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
-            alpc_post(ap[po].peer, &m);
+            if (m.id && m.id == also_msgid) {                             // the answer to the -a SbCreateProcess: nobody waits for it
+                also_msgid = 0;
+                if (also_ti >= 0 && thr[also_ti].state == TS_SUSPENDED) thr[also_ti].state = TS_READY;
+                fprintf(stderr, "nt-boot: -a: csrss answered SbCreateProcess (status %#x), process %#x runs\n", rd32_buf(m.data + 4), also_pid);
+                also_ti = -1;
+            }
+            else alpc_post(ap[po].peer, &m);
         } else if (ap[po].kind == 1) {                                   // reply sent on the connection port handle
             int ci = alpc_pend_take(m.id);
 
@@ -3405,18 +4499,35 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
         uint32_t st;
 
         if (alpc_pop(po, &m)) {
-            if ((st = alpc_deliver(cur, recv, lenp, arg(6), &m))) return st;
+            if ((st = alpc_deliver(cur, recv, lenp, attrs, &m))) return st;
             return STATUS_SUCCESS;
         }
-        t->deadline = deadline_from(arg(7));
+        t->deadline = deadline_from(timeout);
         if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; return STATUS_TIMEOUT; }
         t->state = TS_BLOCKED;
         t->wait = WK_ALPC;
         t->port = po;
-        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0; t->attrs = arg(6);
+        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0; t->attrs = attrs;
         return SVC_BLOCKED;
     }
     return STATUS_SUCCESS;
+}
+
+static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
+{
+    (void)k;
+    return alpc_send_wait_receive(arg(0), arg(1), arg(2), arg(4), arg(5), arg(6), arg(7));
+}
+
+// Legacy LPC: NtReplyWaitReceivePort(port, PVOID *context, PORT_MESSAGE *reply, PORT_MESSAGE *receive) is a reply (when
+// `reply` is set) followed by a receive, on the same message queues as ALPC. The context out value is 0.
+static uint32_t sys_reply_wait_receive_port(kernel *k)
+{
+    uint32_t ctx = arg(1);
+
+    (void)k;
+    if (ctx && in_guest(ctx, 4)) wr32(ctx, 0);
+    return alpc_send_wait_receive(arg(0), 0, arg(2), arg(3), 0, 0, 0);
 }
 
 // -- the scheduler --
@@ -3508,7 +4619,25 @@ static const svc_impl impls[] = {
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
+    { "NtRegisterThreadTerminatePort", sys_ok },   // csrss asks for a message when a thread ends: nobody is told
+    { "NtQuerySecurityObject", sys_query_security_object },
+    { "NtQuerySystemTime", sys_query_system_time },
+    { "NtQueryDebugFilterState", sys_query_debug_filter_state },
+    { "NtConnectPort", sys_connect_port },
+    { "NtListenPort", sys_listen_port },
+    { "NtAcceptConnectPort", sys_accept_connect_port },
+    { "NtCompleteConnectPort", sys_complete_connect_port },
+    { "NtRequestWaitReplyPort", sys_request_wait_reply_port },
+    { "NtRequestPort", sys_request_port },
+    { "NtReplyPort", sys_reply_port },
+    { "NtSetDefaultHardErrorPort", sys_set_default_hard_error_port },
+    { "NtReplyWaitReceivePort", sys_reply_wait_receive_port },
+    { "NtCreatePort", sys_alpc_create_port }, // legacy LPC server port (csrsrv's SbApiPort): same object, same first two arguments
+    { "NtDeviceIoControlFile", sys_device_io_control_file },
+    { "NtFsControlFile", sys_fs_control_file },
+    { "NtCreateNamedPipeFile", sys_create_named_pipe_file },
     { "NtAlpcConnectPort", sys_alpc_connect_port },
+    { "NtAlpcConnectPortEx", sys_alpc_connect_port_ex },
     { "NtAlpcSendWaitReceivePort", sys_alpc_send_wait_receive_port },
     { "NtCreateWaitCompletionPacket", sys_create_object },
     { "NtCreateIoCompletion", sys_create_io_completion },
@@ -3516,6 +4645,22 @@ static const svc_impl impls[] = {
     { "NtRemoveIoCompletion", sys_remove_io_completion },
     { "NtCreateTimer", sys_create_object },
     { "NtCreateTimer2", sys_create_object },
+    { "NtSetTimer2", sys_set_timer2 },
+    { "NtAllocateLocallyUniqueId", sys_allocate_luid },
+    { "NtQueryWnfStateData", sys_query_wnf_state_data },
+    { "NtDuplicateToken", sys_duplicate_token },
+    { "NtQuerySecurityAttributesToken", sys_query_security_attributes_token },
+    { "NtQueryWnfStateNameInformation", sys_query_wnf_state_name_information },
+    { "NtShutdownSystem", sys_shutdown_system },
+    { "NtAccessCheck", sys_access_check },
+    { "NtAlpcQueryInformationMessage", sys_alpc_query_information_message },
+    { "NtNotifyChangeKey", sys_notify_change_key },
+    { "NtMapCMFModule", sys_map_cmf_module },
+    { "NtPrivilegeCheck", sys_privilege_check },
+    { "NtSubscribeWnfStateChange", sys_ok },            // subscriptions are accepted and never fire
+    { "NtUnsubscribeWnfStateChange", sys_ok },
+    { "NtSetWnfProcessNotificationEvent", sys_ok },     // WNF notifications never come: nothing publishes states
+    { "NtCancelTimer2", sys_ok },
     { "NtSetInformationWorkerFactory", sys_set_information_worker_factory },
     { "NtShutdownWorkerFactory", sys_ok },
     { "NtTraceControl", sys_status_not_supported },
@@ -3541,6 +4686,10 @@ static const svc_impl impls[] = {
     { "NtSetSystemInformation", sys_ok },
     { "NtCreateThreadEx", sys_create_thread_ex },
     { "NtResumeThread", sys_resume_thread },
+    { "NtOpenProcess", sys_open_process },
+    { "NtWriteVirtualMemory", sys_write_virtual_memory },
+    { "NtReadVirtualMemory", sys_read_virtual_memory },
+    { "NtOpenThread", sys_open_thread },
     { "NtTerminateThread", sys_terminate_thread },
     { "NtQueryInformationThread", sys_query_information_thread },
     { "NtQueryInformationToken", sys_query_information_token },
@@ -3554,6 +4703,9 @@ static const svc_impl impls[] = {
     { "NtAlertThreadByThreadId", sys_alert_thread_by_thread_id },
     { "NtQueryLicenseValue", sys_status_object_name_not_found },
     { "NtSetEvent", sys_set_event },
+    { "NtQueryEvent", sys_query_event },
+    { "NtSetInformationObject", sys_set_information_object },
+    { "NtInitializeNlsFiles", sys_initialize_nls_files },
     { "NtResetEvent", sys_reset_event },
     { "NtClearEvent", sys_reset_event },
     { "NtOpenFile", sys_open_file },
@@ -3570,6 +4722,7 @@ static const svc_impl impls[] = {
     { "NtDuplicateObject", sys_duplicate_object },
     { "NtQueryDirectoryObject", sys_query_directory_object },
     { "NtAlpcSetInformation", sys_alpc_set_information },
+    { "NtAlpcQueryInformation", sys_alpc_query_information },
     { "NtAlpcAcceptConnectPort", sys_alpc_accept_connect_port },
     { "NtAlpcOpenSenderProcess", sys_alpc_open_sender_process },
     { "NtAlpcImpersonateClientOfPort", sys_ok },
@@ -3616,12 +4769,52 @@ static int do_syscall(void)
         }
         if (result != 0xfffffffeu && result != SVC_BLOCKED) K.cpu.r[0] = result;
         if (K.trace)
-            fprintf(stderr, "svc %-34s tid %#x (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, rd32(K.cpu.tpidrurw + 0x24),
-                    a[0], a[1], a[2], a[3], a[4], a[5], result == 0xfffffffeu ? K.cpu.r[0] : result);
+            fprintf(stderr, "svc %-34s tid %#x (%#x %#x %#x %#x %#x %#x) -> %#x  insn %llu\n", name, rd32(K.cpu.tpidrurw + 0x24),
+                    a[0], a[1], a[2], a[3], a[4], a[5], result == 0xfffffffeu ? K.cpu.r[0] : result, (unsigned long long)K.cpu.icount);
+        if (getenv("NTB_ITRACE") && !K.itrace_from && !strcmp(name, "NtSetInformationThread") && a[1] == 5 && rd32(K.cpu.tpidrurw + 0x24) == (uint32_t)strtoul(getenv("NTB_ITRACE"), NULL, 0)) {
+            K.itrace_from = K.cpu.icount + 1;                  // debugging: trace the instructions after this call (a new window per run)
+            K.itrace_to = K.cpu.icount + 14000;
+        }
+        if (K.trace && getenv("NTB_CALLERS") && (uint32_t)strtoul(getenv("NTB_CALLERS"), NULL, 0) == rd32(K.cpu.tpidrurw + 0x24)) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    caller: %s", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 6 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, " < %s", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+            fputc('\n', stderr);
+        }
+        return 0;
+    }
+    if ((num & 0xf000u) == 0x1000u) {
+        // win32k service (shadow table): there is no window station or GDI behind it. Every call
+        // succeeds with 0 so csrss can go on; the first use of each number is logged.
+        static uint8_t seen[0x1000 / 8];
+        unsigned idx = num & 0xfffu;
+        unsigned slot = K.ring_n++ % 48;
+
+        if (!(seen[idx / 8] & (1u << (idx % 8)))) {
+            seen[idx / 8] |= (uint8_t)(1u << (idx % 8));
+            fprintf(stderr, "nt-boot: win32k stub service %#x (%#x %#x %#x %#x) caller %s\n", num, a[0], a[1], a[2], a[3],
+                    symbolize(K.cpu.r[14], caller, sizeof caller));
+        }
+        K.ring[slot].num = num;
+        memcpy(K.ring[slot].a, a, sizeof K.ring[slot].a);
+        // Services whose result the user-mode DLLs check must return TRUE: 0x114f (minuser's initialization, called as (2, 0)) and
+        // 0x1102 (GDI32's initialization: GdiDllInitialize fails when it returns 0).
+        // 0x1006 is RegisterLogonProcess(pid, secure), whose caller (wininit) quits when it returns FALSE.
+        uint32_t res = (num == 0x114f || num == 0x1102 || num == 0x1006) ? 1 : 0;
+
+        K.ring[slot].result = res;
+        K.ring[slot].lr = K.cpu.r[14];
+        K.cpu.r[0] = res;
         return 0;
     }
     if (K.keep_going) {
-        fprintf(stderr, "unimplemented %-30s (%#x %#x %#x %#x | %#x %#x) caller %s\n", name ? name : "?", a[0], a[1], a[2], a[3], a[4], a[5],
+        fprintf(stderr, "unimplemented %-30s #%#x (%#x %#x %#x %#x | %#x %#x) caller %s\n", name ? name : "?", num, a[0], a[1], a[2], a[3], a[4], a[5],
                 symbolize(K.cpu.r[14], caller, sizeof caller));
         K.cpu.r[0] = STATUS_NOT_IMPLEMENTED;
         {
@@ -3654,13 +4847,14 @@ int main(int argc, char **argv)
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "-t")) K.trace = 1;
         else if (!strcmp(argv[ai], "-k")) K.keep_going = 1;
+        else if (!strcmp(argv[ai], "-a") && ai + 1 < argc) also_program = argv[++ai];
         else if (!strcmp(argv[ai], "-w") && ai + 1 < argc) K.watch = (uint32_t)strtoul(argv[++ai], NULL, 0);
         else if (!strcmp(argv[ai], "-i") && ai + 1 < argc) { K.itrace_from = strtoull(argv[++ai], NULL, 0); K.itrace_to = strtoull(strchr(argv[ai], ',') + 1, NULL, 0); }
         else if (!strcmp(argv[ai], "-n") && ai + 1 < argc) limit = strtoull(argv[++ai], NULL, 0);
-        else return die("usage: nt-boot [-t] [-k] [-w addr] [-n max_insns] dir program.exe", NULL);
+        else return die("usage: nt-boot [-t] [-k] [-a also.exe] [-w addr] [-n max_insns] dir program.exe", NULL);
         ai++;
     }
-    if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-w addr] [-n max_insns] dir program.exe", NULL);
+    if (argc - ai != 2) return die("usage: nt-boot [-t] [-k] [-a also.exe] [-w addr] [-n max_insns] dir program.exe", NULL);
     K.dir = argv[ai];
 
     procs[0].mem = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);

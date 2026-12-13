@@ -22,8 +22,19 @@ import sys
 DLLS = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "smss.exe", "csrss.exe", "cmd.exe",
         "csrsrv.dll",                                # csrss.exe imports it
         "basesrv.dll", "winsrv.dll", "conkbd.dll",  # the subsystem DLLs smss loads to start a session
+        "sechost.dll", "kernel32legacy.dll", "advapi32legacy.dll",  # wininit loads these through RPCRT4 and the API sets (not static imports of the files above)
+        "dwminit.dll",                               # wininit loads it (the shell compositor start); --deps pulls what it imports
+        "wininit.exe",                               # the session manager's initial command (it searches System32 for it)
+        "services.exe", "lsass.exe",                 # wininit starts them; it talks to LSA over RPC first
+        "procthreadexthost.dll",                     # wininit/kernelbase delay-load it (\\KnownDlls\\procthreadexthost.dll not found in the phone log; not a static import, so --deps misses it)
+        "combase.dll", "coml2.dll", "kernel.appcore.dll", "ntmarta.dll",  # procthreadexthost loads them through API sets (api-ms-win-core-com, ...), which --deps does not follow
+        "lsasrv.dll", "samsrv.dll", "samlib.dll", "efslsaext.dll", "msv1_0.dll", "SspiSrv.dll",  # lsass.exe loads them (LSA server, SAM server, EFS extension, the NTLM package, the SSPI server); --deps follows their imports
+        "apisetschema.dll",                          # the API set schema ntdll resolves api-ms-win-* imports with
+        "locale.nls",                                # locale data the kernel maps for NtInitializeNlsFiles
         "c_1252.nls", "c_437.nls", "l_intl.nls",  # the NLS tables ntdll expects the kernel to map (code pages and casing)
-        "config/SYSTEM"]                           # the SYSTEM registry hive, read by smss (goes to <dir>/config/)
+        "config/SYSTEM",                           # the SYSTEM registry hive, read by smss (goes to <dir>/config/)
+        "config/SAM", "config/SECURITY",           # the hives lsasrv/samsrv open (HKLM\\SAM, HKLM\\SECURITY)
+        "config/SOFTWARE"]                         # the SOFTWARE hive, read by the session subsystem DLLs
 
 
 class FfuError(Exception):
@@ -144,7 +155,36 @@ class Ffu:
                 o.write(self._read(fo + (a - d), b - a))
 
 
-def extract_dlls(img, outdir):
+def pe_imports(path):
+    """Names of the DLLs a PE file imports (empty on anything that is not a well-formed PE)."""
+    try:
+        d = open(path, "rb").read()
+        pe = struct.unpack_from("<I", d, 0x3c)[0]
+        if d[pe:pe + 4] != b"PE\0\0":
+            return []
+        nsec = struct.unpack_from("<H", d, pe + 6)[0]
+        osz = struct.unpack_from("<H", d, pe + 20)[0]
+        opt = pe + 24
+        magic = struct.unpack_from("<H", d, opt)[0]
+        imp_rva = struct.unpack_from("<I", d, opt + (96 if magic == 0x10b else 112) + 8)[0]
+        secs = [struct.unpack_from("<8sIIII", d, opt + osz + i * 40) for i in range(nsec)]
+
+        def off(r):
+            for _, vs, va, rs, rp in secs:
+                if va <= r < va + max(vs, rs):
+                    return r - va + rp
+            return None
+        names, o = [], off(imp_rva) if imp_rva else None
+        while o is not None and struct.unpack_from("<I", d, o + 12)[0]:
+            n = off(struct.unpack_from("<I", d, o + 12)[0])
+            names.append(d[n:d.index(b"\0", n)].decode("ascii", "replace"))
+            o += 20
+        return names
+    except (OSError, struct.error, ValueError):
+        return []
+
+
+def extract_dlls(img, outdir, deps=False):
     sz = next((p for p in (shutil.which("7zz"), shutil.which("7z"), shutil.which("7za")) if p), None)
     if not sz:
         raise FfuError("7-Zip not found (macOS: brew install sevenzip)")
@@ -170,6 +210,27 @@ def extract_dlls(img, outdir):
             print("%s  %s" % (hashlib.sha256(open(os.path.join(where, base), "rb").read()).hexdigest(), name))
         else:
             print("missing: %s" % name, file=sys.stderr)
+    # --deps: also pull the DLLs the extracted files import (not the api-ms-* names, which the API set schema resolves), until none is left.
+    while deps:
+        want = set()
+        for f in os.listdir(outdir):
+            if f.lower().endswith((".dll", ".exe")):
+                for n in pe_imports(os.path.join(outdir, f)):
+                    low = n.lower()
+                    if not low.startswith(("api-ms-", "ext-ms-")) and "windows/system32/" + low in paths and not os.path.exists(os.path.join(outdir, n)):
+                        want.add(n)
+        if not want:
+            break
+        for n in sorted(want):
+            real = paths["windows/system32/" + n.lower()]
+            subprocess.run([sz, "e", "-y", "-o" + outdir, img, real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            got = os.path.join(outdir, os.path.basename(real))
+            if os.path.exists(got):
+                if os.path.basename(real) != n:
+                    os.replace(got, os.path.join(outdir, n))
+                print("%s  %s (import)" % (hashlib.sha256(open(os.path.join(outdir, n), "rb").read()).hexdigest(), n))
+            else:
+                paths.pop("windows/system32/" + n.lower())
 
 
 def main():
@@ -179,6 +240,7 @@ def main():
     ap.add_argument("--partition", default="MainOS")
     ap.add_argument("-o", "--out", help="write the partition image here")
     ap.add_argument("--dlls", metavar="DIR", help="extract ntdll.dll etc. into DIR (needs 7-Zip)")
+    ap.add_argument("--deps", action="store_true", help="with --dlls: also extract every DLL the extracted files import")
     a = ap.parse_args()
     try:
         ffu = Ffu(a.ffu)
@@ -197,7 +259,7 @@ def main():
             ffu.write_range(off, size, out)
             print("wrote %s (%d bytes)" % (out, size))
             if a.dlls:
-                extract_dlls(out, a.dlls)
+                extract_dlls(out, a.dlls, a.deps)
     except FfuError as e:
         print("ffu_extract: %s" % e, file=sys.stderr)
         return 1

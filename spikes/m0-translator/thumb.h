@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Thumb-2 (ARMv7-A, user mode) decoder and interpreter. Integer instructions only: no VFP, NEON,
-// ARM state or system instructions. Written from the public ARM Architecture Reference Manual.
+// Thumb-2 (ARMv7-A, user mode) decoder and interpreter. Integer instructions plus the VFPv3/v4 subset
+// listed at T_VLDR below; no NEON arithmetic, ARM state or system instructions. Written from the public ARM Architecture Reference Manual.
 #ifndef THUMB_H
 #define THUMB_H
 
@@ -29,9 +29,25 @@ enum thumb_op {
     T_MRS, T_MSR,                             // apsr read/write; msr imm = mask (bit1 nzcvq, bit0 ge)
     T_MRC, T_MCR,                             // coprocessor 15 register transfers; imm = opc1<<12 | crn<<8 | opc2<<4 | crm
     T_VMRS, T_VMSR,                           // VFP system registers: imm = FPSID 0, FPSCR 1, MVFR1 6, MVFR0 7, FPEXC 8; vmrs with rd = 15 copies the flags
+    // VFP. Register fields hold a flat index: S0..S31 as 0..31, D0..D31 as 0..31 (sh = 1 for double).
+    T_VLDR, T_VSTR,                           // rd = register, rn, imm = byte offset, add = U, sh = double
+    T_VLDM, T_VSTM,                           // vldm/vstm/vpush/vpop: rd = first register, list = register count, rn, imm = bytes, idx = P (decrement before), wb, sh = double
+    T_VMOVRS,                                 // vmov Rt <-> Sn: rd = Rt, rn = Sn, imm = 1 when Rt is the destination
+    T_VMOV2,                                  // vmov Rt, Rt2 <-> Dm or <-> Sm, Sm+1: rd = Rt, rs = Rt2, rm = register, sh = double, imm = 1 when the core registers are the destination
+    T_VFP,                                    // data processing: rs = VF_* operation, rd/rn/rm = registers, sh = double, imm = operation argument
     T_NOP,
     T_UNSUPPORTED,                            // valid encoding outside the supported subset
     T_OP_COUNT
+};
+
+enum thumb_vf {                                   // T_VFP operations
+    VF_MLA, VF_MLS, VF_NMLA, VF_NMLS, VF_MUL, VF_NMUL, VF_ADD, VF_SUB, VF_DIV,
+    VF_MOVI,                                      // imm = the 8-bit immediate
+    VF_MOV, VF_ABS, VF_NEG, VF_SQRT,
+    VF_CMP,                                       // imm bit 0 = compare with zero, bit 1 = vcmpe
+    VF_CVT_FF,                                    // single <-> double: sh = 1 narrows (Dm to Sd), sh = 0 widens
+    VF_CVT_IF,                                    // integer in Sm to float: imm = 1 signed
+    VF_CVT_FI                                     // float to integer in Sd: imm bit 0 = signed, bit 1 = round toward zero
 };
 
 enum thumb_o2 { O2_NONE, O2_IMM, O2_REG, O2_RSR };   // none, immediate, register shifted by imm or by register
@@ -69,10 +85,10 @@ typedef struct {
     uint8_t n, z, c, v;       // condition flags, 0 or 1
     uint8_t q, ge;            // sticky saturation flag; GE[3:0] from parallel add/subtract
     uint8_t itstate;
-    uint64_t d[32];           // NEON/VFP D registers (only vld1/vst1 move them so far)
+    uint64_t d[32];           // NEON/VFP D registers; S(2n) is the low and S(2n+1) the high half of D(n)
     uint8_t excl_valid;       // exclusive monitor: set by ldrex, cleared by strex and clrex
     uint32_t excl_addr;
-    uint32_t fpscr, fpexc;    // VFP control and exception registers (only moved by vmrs/vmsr so far)
+    uint32_t fpscr, fpexc;    // VFP control and exception registers (fpscr N Z C V hold the vcmp result)
     uint32_t tpidrurw, tpidruro; // CP15 c13 thread ID registers (user read/write and user read-only): the TEB pointer
     uint8_t *mem;             // guest address a is mem[a]
     size_t mem_size;

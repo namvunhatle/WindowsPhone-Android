@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Thumb-2 interpreter: decodes and executes one instruction per call. No translation cache.
+#include <math.h>
 #include <string.h>
 
 #include "thumb.h"
+
+// vmla and friends round the product before the sum: no fused multiply-add.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "guest memory is accessed in host byte order");
 
@@ -503,6 +511,171 @@ static thumb_step exec_multiple(ctx *x)
     return result;
 }
 
+// ---- VFP -------------------------------------------------------------------------------------
+// IEEE arithmetic on the host: flush-to-zero, default NaN mode and the cumulative exception flags are not modelled.
+
+static uint32_t s_get(const thumb_cpu *c, unsigned n) { return (uint32_t)(c->d[n >> 1] >> (32 * (n & 1))); }
+
+static void s_set(thumb_cpu *c, unsigned n, uint32_t v)
+{
+    unsigned sh = 32 * (n & 1);
+
+    c->d[n >> 1] = (c->d[n >> 1] & ~(0xffffffffull << sh)) | ((uint64_t)v << sh);
+}
+
+static float f_get(const thumb_cpu *c, unsigned n) { uint32_t b = s_get(c, n); float f; memcpy(&f, &b, 4); return f; }
+static void f_set(thumb_cpu *c, unsigned n, float f) { uint32_t b; memcpy(&b, &f, 4); s_set(c, n, b); }
+static double d_get(const thumb_cpu *c, unsigned n) { double f; memcpy(&f, &c->d[n], 8); return f; }
+static void d_set(thumb_cpu *c, unsigned n, double f) { memcpy(&c->d[n], &f, 8); }
+
+// Round to an integral value following the FPSCR rounding mode (0 nearest even, 1 up, 2 down, 3 toward zero).
+static double round_mode(double v, unsigned mode)
+{
+    double t;
+
+    if (!(v > -4503599627370496.0 && v < 4503599627370496.0)) return v; // |v| >= 2^52, infinity or NaN
+    t = (double)(int64_t)v;                                              // toward zero
+    if (t == v || mode == 3) return t;
+    if (mode == 1) return v > 0 ? t + 1 : t;
+    if (mode == 2) return v < 0 ? t - 1 : t;
+    {
+        double diff = v > t ? v - t : t - v, away = v > 0 ? t + 1 : t - 1;
+
+        if (diff > 0.5) return away;
+        if (diff < 0.5) return t;
+        return fmod(t, 2.0) == 0 ? t : away;
+    }
+}
+
+static uint32_t to_int(double v, int is_signed, unsigned mode)
+{
+    if (v != v) return 0;
+    v = round_mode(v, mode);
+    if (is_signed) return v >= 2147483647.0 ? 0x7fffffffu : v <= -2147483648.0 ? 0x80000000u : (uint32_t)(int32_t)v;
+    return v >= 4294967295.0 ? 0xffffffffu : v <= 0 ? 0 : (uint32_t)v;
+}
+
+static void vfp_flags(thumb_cpu *c, uint32_t nzcv) { c->fpscr = (c->fpscr & 0x0fffffffu) | nzcv; }
+
+static void vfp_compare(thumb_cpu *c, double a, double b)
+{
+    if (a != a || b != b) vfp_flags(c, 0x30000000u);   // unordered: C V
+    else if (a == b) vfp_flags(c, 0x60000000u);        // equal: Z C
+    else if (a < b) vfp_flags(c, 0x80000000u);         // less: N
+    else vfp_flags(c, 0x20000000u);                    // greater: C
+}
+
+// One data-processing instruction on doubles (dbl) or singles; singles go through float so each result is rounded once.
+static void exec_vfp_data(thumb_cpu *c, const thumb_insn *d)
+{
+    unsigned rd = d->rd, rn = d->rn, rm = d->rm, mode = (c->fpscr >> 22) & 3;
+
+    switch (d->rs) {
+    case VF_MOVI: {
+        unsigned i = d->imm, a = (i >> 7) & 1, b = (i >> 6) & 1, rest = i & 0x3f;
+
+        if (d->sh) c->d[rd] = ((uint64_t)a << 63) | ((uint64_t)!b << 62) | ((uint64_t)(b ? 0xff : 0) << 54) | ((uint64_t)rest << 48);
+        else s_set(c, rd, (a << 31) | (!b << 30) | ((b ? 0x1fu : 0) << 25) | (rest << 19));
+        return;
+    }
+    case VF_CVT_FF:
+        if (d->sh) f_set(c, rd, (float)d_get(c, rm));
+        else d_set(c, rd, (double)f_get(c, rm));
+        return;
+    case VF_CVT_IF: {
+        uint32_t v = s_get(c, rm);
+
+        if (d->sh) d_set(c, rd, d->imm ? (double)(int32_t)v : (double)v);
+        else f_set(c, rd, d->imm ? (float)(int32_t)v : (float)v);
+        return;
+    }
+    case VF_CVT_FI: {
+        double v = d->sh ? d_get(c, rm) : (double)f_get(c, rm);
+
+        s_set(c, rd, to_int(v, d->imm & 1, (d->imm & 2) ? 3 : mode));
+        return;
+    }
+    default: break;
+    }
+    if (d->sh) {
+        double n = d_get(c, rn), m = d_get(c, rm), dd = d_get(c, rd), p, r;
+
+        switch (d->rs) {
+        case VF_MLA: p = n * m; r = dd + p; break;
+        case VF_MLS: p = n * m; r = dd - p; break;
+        case VF_NMLA: p = n * m; r = -dd - p; break;
+        case VF_NMLS: p = n * m; r = -dd + p; break;
+        case VF_MUL: r = n * m; break;
+        case VF_NMUL: r = -(n * m); break;
+        case VF_ADD: r = n + m; break;
+        case VF_SUB: r = n - m; break;
+        case VF_DIV: r = n / m; break;
+        case VF_MOV: c->d[rd] = c->d[rm]; return;
+        case VF_ABS: c->d[rd] = c->d[rm] & ~(1ull << 63); return;
+        case VF_NEG: c->d[rd] = c->d[rm] ^ (1ull << 63); return;
+        case VF_SQRT: r = sqrt(m); break;
+        case VF_CMP: vfp_compare(c, dd, (d->imm & 1) ? 0.0 : m); return;
+        default: return;
+        }
+        d_set(c, rd, r);
+    } else {
+        float n = f_get(c, rn), m = f_get(c, rm), dd = f_get(c, rd), p, r;
+
+        switch (d->rs) {
+        case VF_MLA: p = n * m; r = dd + p; break;
+        case VF_MLS: p = n * m; r = dd - p; break;
+        case VF_NMLA: p = n * m; r = -dd - p; break;
+        case VF_NMLS: p = n * m; r = -dd + p; break;
+        case VF_MUL: r = n * m; break;
+        case VF_NMUL: r = -(n * m); break;
+        case VF_ADD: r = n + m; break;
+        case VF_SUB: r = n - m; break;
+        case VF_DIV: r = n / m; break;
+        case VF_MOV: s_set(c, rd, s_get(c, rm)); return;
+        case VF_ABS: s_set(c, rd, s_get(c, rm) & 0x7fffffffu); return;
+        case VF_NEG: s_set(c, rd, s_get(c, rm) ^ 0x80000000u); return;
+        case VF_SQRT: r = sqrtf(m); break;
+        case VF_CMP: vfp_compare(c, dd, (d->imm & 1) ? 0.0f : m); return;
+        default: return;
+        }
+        f_set(c, rd, r);
+    }
+}
+
+// vldr, vstr, vldm, vstm, vpush, vpop.
+static thumb_step exec_vfp_mem(ctx *x)
+{
+    thumb_cpu *c = x->c;
+    const thumb_insn *d = x->d;
+    uint32_t base = d->rn == 15 ? (x->pc + 4) & ~3u : c->r[d->rn];
+    unsigned size = d->sh ? 8 : 4, count = 1;
+    uint32_t addr, end;
+
+    if (d->op == T_VLDM || d->op == T_VSTM) {
+        count = d->list;
+        end = d->add ? base + d->imm : base - d->imm;
+        addr = d->idx ? end : base;           // decrement before starts at the lowest address
+    } else {
+        addr = d->add ? base + d->imm : base - d->imm;
+        end = 0;
+    }
+    if ((uint64_t)addr + (uint64_t)size * count > c->mem_size) { c->fault_addr = addr; return STEP_MEM_FAULT; }
+    for (unsigned i = 0; i < count; i++) {
+        unsigned r = d->rd + i;
+        uint8_t *m = c->mem + addr + size * i;
+
+        if (d->op == T_VLDR || d->op == T_VLDM) {
+            if (d->sh) memcpy(&c->d[r], m, 8);
+            else { uint32_t v; memcpy(&v, m, 4); s_set(c, r, v); }
+        } else {
+            if (d->sh) memcpy(m, &c->d[r], 8);
+            else { uint32_t v = s_get(c, r); memcpy(m, &v, 4); }
+        }
+    }
+    if ((d->op == T_VLDM || d->op == T_VSTM) && d->wb) c->r[d->rn] = end;
+    return STEP_OK;
+}
+
 static thumb_step execute(ctx *x)
 {
     const thumb_insn *d = x->d;
@@ -526,6 +699,30 @@ static thumb_step execute(ctx *x)
     case T_SMULXY: case T_SMULWY: case T_SMUAD: case T_SMUSD: case T_SMMUL: case T_SMMLS: case T_USAD8: case T_SMLALXY:
         return exec_dsp(x);
     case T_LDM: case T_STM: return exec_multiple(x);
+    case T_VLDR: case T_VSTR: case T_VLDM: case T_VSTM: return exec_vfp_mem(x);
+    case T_VMOVRS: {
+        thumb_cpu *c = x->c;
+
+        if (d->imm) c->r[d->rd] = s_get(c, d->rn);
+        else s_set(c, d->rn, c->r[d->rd]);
+        return STEP_OK;
+    }
+    case T_VMOV2: {
+        thumb_cpu *c = x->c;
+
+        if (d->sh) {
+            if (d->imm) { c->r[d->rd] = (uint32_t)c->d[d->rm]; c->r[d->rs] = (uint32_t)(c->d[d->rm] >> 32); }
+            else c->d[d->rm] = (uint64_t)c->r[d->rd] | ((uint64_t)c->r[d->rs] << 32);
+        } else if (d->imm) {
+            c->r[d->rd] = s_get(c, d->rm);
+            c->r[d->rs] = s_get(c, d->rm + 1);
+        } else {
+            s_set(c, d->rm, c->r[d->rd]);
+            s_set(c, d->rm + 1, c->r[d->rs]);
+        }
+        return STEP_OK;
+    }
+    case T_VFP: exec_vfp_data(x->c, d); return STEP_OK;
     case T_CLREX: x->c->excl_valid = 0; return STEP_OK;
     case T_NOP: return STEP_OK;
     case T_VLD1: case T_VST1: {

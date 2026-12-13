@@ -26,6 +26,9 @@ struct pe_info {
 /* Reads and validates headers only. */
 int pe_probe(const uint8_t *file, size_t len, struct pe_info *out);
 
+/* Finds the section named `name` (at most 8 characters): its raw data in the file and its virtual size. 0 on success. */
+int pe_section(const uint8_t *file, size_t len, const char *name, uint32_t *raw_off, uint32_t *raw_size, uint32_t *virt_size);
+
 /* Resolves one import: `dll`/`name` (or `ordinal` when name is NULL). Return 0 and set *addr, or non-zero. Returning
    PE_RESOLVE_KEEP leaves the IAT slot as the file has it (the hint/name RVA), for a loader that snaps the import itself. */
 #define PE_RESOLVE_KEEP 2

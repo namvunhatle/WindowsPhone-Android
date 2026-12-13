@@ -27,6 +27,9 @@ int main(int argc, char **argv) {
   struct pe_info li, ai;
   CHECK(pe_probe(lf, ln, &li) == PE_OK); CHECK(pe_probe(af, an, &ai) == PE_OK);
   CHECK(pe_probe(lf, 10, &li) != PE_OK);
+  { uint32_t ro, rs, vs;
+    CHECK(pe_section(lf, ln, ".text", &ro, &rs, &vs) == PE_OK && rs != 0 && vs != 0 && ro + rs <= ln);
+    CHECK(pe_section(lf, ln, ".nosuch", &ro, &rs, &vs) != PE_OK); }
   CHECK(ai.subsystem == 3 && ai.machine == PE_MACHINE_ARMNT && ai.stack_reserve != 0);   /* linked /subsystem:console */
   uint8_t bad[64]; memcpy(bad, lf, 64); bad[0] = 'X'; CHECK(pe_probe(bad, 64, &li) == PE_E_BAD_HEADER);
 

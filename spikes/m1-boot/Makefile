@@ -6,7 +6,7 @@ PE := ../m0-pe
 
 build/nt-boot: nt-boot.c hive.c hive.h hostfs.c hostfs.h ioq.c ioq.h ntime.c ntime.h $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h
 	mkdir -p build
-	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-boot.c hive.c hostfs.c ioq.c ntime.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-boot.c hive.c hostfs.c ioq.c ntime.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@ -lm
 
 build/hive-test: test/hive_test.c hive.c hive.h
 	mkdir -p build
@@ -59,7 +59,9 @@ build/test/unimpl.exe: build/test/app_unimpl.obj build/test/ntdll.dll
 	$(LINK) /base:0x400000 /entry:app_main /out:$@ build/test/app_unimpl.obj build/test/ntdll.lib
 
 test: build/nt-boot build/hive-test build/hostfs-test build/ioq-test build/ntime-test build/test/app.exe build/test/unimpl.exe build/test/threads.exe build/test/alpc.exe build/test/waits.exe build/test/token.exe
-	build/hive-test
+	mkdir -p build/test/config
+	printf 'LOCALE-FIXTURE' > build/test/locale.nls
+	HIVE_OUT=build/test/config/SOFTWARE build/hive-test
 	build/hostfs-test
 	build/ioq-test
 	build/ntime-test
