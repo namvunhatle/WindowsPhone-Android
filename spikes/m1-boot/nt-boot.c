@@ -4752,6 +4752,22 @@ static int do_syscall(void)
         if (K.trace)
             fprintf(stderr, "svc %-34s tid %#x (%#x %#x %#x %#x %#x %#x) -> %#x  insn %llu\n", name, rd32(K.cpu.tpidrurw + 0x24),
                     a[0], a[1], a[2], a[3], a[4], a[5], result == 0xfffffffeu ? K.cpu.r[0] : result, (unsigned long long)K.cpu.icount);
+        if (getenv("NTB_ITRACE") && !K.itrace_from && !strcmp(name, "NtSetInformationThread") && a[1] == 5 && rd32(K.cpu.tpidrurw + 0x24) == (uint32_t)strtoul(getenv("NTB_ITRACE"), NULL, 0)) {
+            K.itrace_from = K.cpu.icount + 1;                  // debugging: trace the instructions after this call (a new window per run)
+            K.itrace_to = K.cpu.icount + 14000;
+        }
+        if (K.trace && getenv("NTB_CALLERS") && (uint32_t)strtoul(getenv("NTB_CALLERS"), NULL, 0) == rd32(K.cpu.tpidrurw + 0x24)) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    caller: %s", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 6 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, " < %s", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+            fputc('\n', stderr);
+        }
         return 0;
     }
     if ((num & 0xf000u) == 0x1000u) {
