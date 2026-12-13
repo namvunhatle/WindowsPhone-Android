@@ -3366,6 +3366,19 @@ static int alpc_pop(int po, amsg *m)
 }
 
 // NtAlpcCreatePort(handle *, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *)
+// NtDeviceIoControlFile(handle, event, apc, apc context, IO_STATUS_BLOCK *, code, in, in len, out, out len). Only the console
+// driver (\\Device\\ConDrv, a handle with nothing behind it) is accepted: every code succeeds and returns no data.
+static uint32_t sys_device_io_control_file(kernel *k)
+{
+    object *o = file_from_handle(arg(0));
+
+    (void)k;
+    if (!o) return STATUS_INVALID_HANDLE;
+    if (o->fd >= 0 || strncasecmp(o->name, "\\Device\\ConDrv", 14)) return STATUS_NOT_IMPLEMENTED;
+    put_iosb(arg(4), STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
 static uint32_t sys_alpc_create_port(kernel *k)
 {
     uint32_t st = ob_create(1, OB_PORT, "NtAlpcCreatePort");
@@ -3496,15 +3509,13 @@ static uint32_t sys_alpc_open_sender_process(kernel *k)
 // NtAlpcSendWaitReceivePort(port, flags, send message, send attrs, receive message, buffer length, receive attrs, timeout).
 // A send on a client port is a request (ALPC_SYNC_REQUEST: wait for its reply); on a server port it is a reply.
 // A receive message takes the next queued message or blocks.
-static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
+static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout)
 {
-    object *o = ob_from_handle(arg(0));
-    uint32_t flags = arg(1), send = arg(2), recv = arg(4), lenp = arg(5);
+    object *o = ob_from_handle(handle);
     thread *t = &thr[cur];
     int po;
     amsg m;
 
-    (void)k;
     if (!o || o->type != OB_PORT || !ap[o - objs].kind) return STATUS_INVALID_HANDLE;
     po = (int)(o - objs);
     alpc_dump(send ? "send" : "receive", send, flags);
@@ -3519,11 +3530,11 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
             alpc_post(ap[po].peer, &m);
             if (flags & ALPC_SYNC_REQUEST) {
                 alpc_pend_add(m.id, po);                                 // the reply comes back by message id
-                t->deadline = deadline_from(arg(7));
+                t->deadline = deadline_from(timeout);
                 t->state = TS_BLOCKED;
                 t->wait = WK_ALPC;
                 t->port = po;
-                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id; t->attrs = arg(6);
+                t->out[0] = recv; t->out[1] = lenp; t->out[2] = m.id; t->attrs = attrs;
                 return SVC_BLOCKED;
             }
         } else if (ap[po].kind == 2) {                                   // reply from the server
@@ -3545,18 +3556,35 @@ static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
         uint32_t st;
 
         if (alpc_pop(po, &m)) {
-            if ((st = alpc_deliver(cur, recv, lenp, arg(6), &m))) return st;
+            if ((st = alpc_deliver(cur, recv, lenp, attrs, &m))) return st;
             return STATUS_SUCCESS;
         }
-        t->deadline = deadline_from(arg(7));
+        t->deadline = deadline_from(timeout);
         if (t->deadline <= now_ns()) { t->deadline = NT_FOREVER; return STATUS_TIMEOUT; }
         t->state = TS_BLOCKED;
         t->wait = WK_ALPC;
         t->port = po;
-        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0; t->attrs = arg(6);
+        t->out[0] = recv; t->out[1] = lenp; t->out[2] = 0; t->attrs = attrs;
         return SVC_BLOCKED;
     }
     return STATUS_SUCCESS;
+}
+
+static uint32_t sys_alpc_send_wait_receive_port(kernel *k)
+{
+    (void)k;
+    return alpc_send_wait_receive(arg(0), arg(1), arg(2), arg(4), arg(5), arg(6), arg(7));
+}
+
+// Legacy LPC: NtReplyWaitReceivePort(port, PVOID *context, PORT_MESSAGE *reply, PORT_MESSAGE *receive) is a reply (when
+// `reply` is set) followed by a receive, on the same message queues as ALPC. The context out value is 0.
+static uint32_t sys_reply_wait_receive_port(kernel *k)
+{
+    uint32_t ctx = arg(1);
+
+    (void)k;
+    if (ctx && in_guest(ctx, 4)) wr32(ctx, 0);
+    return alpc_send_wait_receive(arg(0), 0, arg(2), arg(3), 0, 0, 0);
 }
 
 // -- the scheduler --
@@ -3648,6 +3676,9 @@ static const svc_impl impls[] = {
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
+    { "NtReplyWaitReceivePort", sys_reply_wait_receive_port },
+    { "NtCreatePort", sys_alpc_create_port }, // legacy LPC server port (csrsrv's SbApiPort): same object, same first two arguments
+    { "NtDeviceIoControlFile", sys_device_io_control_file },
     { "NtAlpcConnectPort", sys_alpc_connect_port },
     { "NtAlpcSendWaitReceivePort", sys_alpc_send_wait_receive_port },
     { "NtCreateWaitCompletionPacket", sys_create_object },
