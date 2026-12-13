@@ -3760,7 +3760,7 @@ static int do_syscall(void)
         return 0;
     }
     if (K.keep_going) {
-        fprintf(stderr, "unimplemented %-30s (%#x %#x %#x %#x | %#x %#x) caller %s\n", name ? name : "?", a[0], a[1], a[2], a[3], a[4], a[5],
+        fprintf(stderr, "unimplemented %-30s #%#x (%#x %#x %#x %#x | %#x %#x) caller %s\n", name ? name : "?", num, a[0], a[1], a[2], a[3], a[4], a[5],
                 symbolize(K.cpu.r[14], caller, sizeof caller));
         K.cpu.r[0] = STATUS_NOT_IMPLEMENTED;
         {
