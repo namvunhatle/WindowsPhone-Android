@@ -1534,6 +1534,24 @@ static void shm_sync_in(int proc)    // section backing -> process memory
 
 // Map an anonymous section by value: give this process a view of the shared backing. The bytes of every other
 // live view are folded into the backing first, so a parameter block written by the creator arrives intact.
+// Map the shared backing of section `o` into process `pi` (not necessarily the running one); returns the base, 0 on failure.
+static uint32_t map_shared_into(int pi, object *o, uint32_t size)
+{
+    uint32_t base;
+    process *p = &procs[pi];
+
+    if (!o->shm) {
+        o->shm_len = (uint32_t)o->size;
+        if (o->shm_len < size) o->shm_len = size;
+        if (!(o->shm = calloc(1, o->shm_len))) return 0;
+    }
+    for (int q = 0; q < nprocs; q++) shm_sync_out(q);
+    if (!(base = proc_alloc(p, size))) return 0;
+    memcpy(p->mem + base, o->shm, size < o->shm_len ? size : o->shm_len);
+    shm_view_add((int)(o - objs), pi, base, size);
+    return base;
+}
+
 static uint32_t map_shared_section(object *o, uint32_t pbase, uint32_t pview, uint32_t size)
 {
     uint32_t base, sec = (uint32_t)(o - objs);
@@ -3231,7 +3249,7 @@ static uint32_t sys_wait_for_work_via_worker_factory(kernel *k)
 #define ALPC_REQUEST 1
 #define ALPC_REPLY 2
 #define ALPC_SYNC_REQUEST 0x20000
-typedef struct { uint16_t type, len; uint32_t pid, tid, id; int from; uint8_t data[ALPC_DATA]; } amsg;
+typedef struct { uint16_t type, len; uint32_t pid, tid, id; int from; uint32_t vobj, vsize; uint8_t data[ALPC_DATA]; } amsg;   // vobj: section object + 1 of a data view (0 none)
 typedef struct {
     int kind;                          // 0 not a port, 1 connection, 2 server communication, 3 client communication
     int peer;                          // communication ports: the other end
@@ -3239,6 +3257,7 @@ typedef struct {
     int comp;                          // associated IO completion port object, -1 none
     uint32_t key;                      // its completion key
     uint32_t ctx;                      // server communication ports: the PortContext given to NtAlpcAcceptConnectPort
+    uint32_t vbase, vsize;             // client ports (legacy connect): where the client's view was mapped in the server
     amsg q[ALPC_QMAX];
     unsigned head, n;
 } alpcp;
@@ -3287,6 +3306,33 @@ static void alpc_write_context(uint8_t *mem, uint32_t attrs, const amsg *m)
     memcpy(mem + attrs + 4, &valid, 4);
 }
 
+// The data view attribute (ALPC_DATA_VIEW_ATTR: Flags, SectionHandle, ViewBase, ViewSize; 16 bytes), after the security attribute
+// when that one is allocated. Written for a connection request that carries a client view, mapped into the receiver's process.
+// csrss refuses a connection that arrives without it.
+static void alpc_write_view(int ti, uint32_t attrs, const amsg *m)
+{
+    uint8_t *mem = thread_mem(ti);
+    uint32_t alloc, valid, off = 8, base, size = m->vsize;
+    object *o;
+
+    if (!m->vobj || !attrs || attrs + 8 > GUEST_SIZE) return;
+    memcpy(&alloc, mem + attrs, 4);
+    if (!(alloc & 0x40000000u)) return;
+    if (alloc & 0x80000000u) off += 12;
+    if (attrs + off + 16 > GUEST_SIZE) return;
+    o = &objs[m->vobj - 1];
+    if (!size) size = (uint32_t)o->size;
+    if (!(base = map_shared_into(thr[ti].proc, o, size))) return;
+    if (m->from >= 0) { ap[m->from].vbase = base; ap[m->from].vsize = size; }
+    memset(mem + attrs + off, 0, 16);
+    memcpy(mem + attrs + off + 8, &base, 4);
+    memcpy(mem + attrs + off + 12, &size, 4);
+    memcpy(&valid, mem + attrs + 4, 4);
+    valid |= 0x40000000u;
+    memcpy(mem + attrs + 4, &valid, 4);
+    if (K.trace) fprintf(stderr, "nt-boot: ALPC data view: section object %d mapped at %#x size %#x in pid %#x\n", m->vobj - 1, base, size, procs[thr[ti].proc].pid);
+}
+
 static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs, const amsg *m)
 {
     uint8_t *mem = thread_mem(i);
@@ -3307,6 +3353,7 @@ static uint32_t alpc_deliver(int i, uint32_t buf, uint32_t lenp, uint32_t attrs,
     memcpy(mem + buf + 16, &m->id, 4);
     memcpy(mem + buf + ALPC_HDR, m->data, m->len);
     alpc_write_context(mem, attrs, m);
+    alpc_write_view(i, attrs, m);
     return 0;
 }
 
@@ -3495,6 +3542,11 @@ static uint32_t alpc_accept(object *cp, uint32_t outh, uint32_t pctx, uint32_t r
             alpc_read(reqmsg, &reply);
             reply.type = 0;
             alpc_deliver(ci, thr[ci].out[0], thr[ci].out[1], 0, &reply);    // the reply data returns in the client's connection message
+            if (thr[ci].attrs && ap[client].vbase) {                         // legacy connect: ViewRemoteBase of the client view, and the server view
+                uint8_t *cm = thread_mem(ci);
+
+                if (thr[ci].attrs + 0x18 <= GUEST_SIZE) memcpy(cm + thr[ci].attrs + 0x14, &ap[client].vbase, 4);
+            }
             wake(ci, STATUS_SUCCESS);
         }
     } else {
@@ -3546,6 +3598,26 @@ static uint32_t sys_connect_port(kernel *k)
 
         if (n > ALPC_DATA) n = ALPC_DATA;
         if (n && in_guest(info, n)) { memcpy(m.data, K.cpu.mem + info, n); m.len = (uint16_t)n; }
+    }
+    // Client view (PORT_VIEW: Length, SectionHandle, SectionOffset, ViewSize, ViewBase, ViewRemoteBase): the kernel maps the
+    // section into the client (ViewBase) and into the server (ViewRemoteBase, set when the server accepts).
+    if (arg(3) && in_guest(arg(3), 0x18) && rd32(arg(3)) >= 0x18 && rd32(arg(3) + 4)) {
+        object *so = ob_from_handle(rd32(arg(3) + 4));
+
+        if (so && so->type == OB_SECTION && !so->image) {
+            uint32_t size = rd32(arg(3) + 0xc) ? rd32(arg(3) + 0xc) : (uint32_t)so->size;
+
+            if (map_shared_section(so, arg(3) + 0x10, arg(3) + 0xc, size) == STATUS_SUCCESS) {
+                m.vobj = (uint32_t)(so - objs) + 1;
+                m.vsize = size;
+            }
+        }
+    }
+    t->attrs = arg(3);                                                   // where accept reports the server's base
+    if (K.trace) {
+        fprintf(stderr, "nt-boot: NtConnectPort info %#x length ptr %#x -> %u bytes, client view %#x server view %#x:", info, lenp, m.len, arg(3), arg(4));
+        for (unsigned i = 0; i < m.len && i < 48; i++) fprintf(stderr, " %02x", m.data[i]);
+        fprintf(stderr, "\n");
     }
     m.type = ALPC_CONNECTION_REQUEST;
     m.id = ++alpc_msgid;
