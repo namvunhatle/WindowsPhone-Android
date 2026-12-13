@@ -2971,6 +2971,20 @@ static uint32_t sys_query_information_thread(kernel *k)
 
     (void)k;
     if (i < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) == 0x14) {                                                // ThreadIsTerminated: ULONG
+        if (arg(3) < 4) return 0xC0000004u;
+        if (!in_guest(buf, 4)) return STATUS_ACCESS_VIOLATION;
+        wr32(buf, thr[i].state == TS_DEAD);
+        if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 4);
+        return STATUS_SUCCESS;
+    }
+    if (arg(1) == 1) {                                                   // ThreadTimes: KERNEL_USER_TIMES (creation, exit, kernel, user)
+        if (arg(3) < 0x20) return 0xC0000004u;
+        if (!in_guest(buf, 0x20)) return STATUS_ACCESS_VIOLATION;
+        memset(K.cpu.mem + buf, 0, 0x20);                                // CPU time is not accounted: all zero
+        if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 0x20);
+        return STATUS_SUCCESS;
+    }
     if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
     if (arg(3) < 0x1c) return 0xC0000004u;                               // STATUS_INFO_LENGTH_MISMATCH
     if (!in_guest(buf, 0x1c)) return STATUS_ACCESS_VIOLATION;
@@ -3521,6 +3535,9 @@ static uint32_t sys_connect_port(kernel *k)
     alpc_new(c, 3);
     ap[c].parent = server;
     if ((st = put_handle(ph, c))) return st;
+    // MaximumMessageLength out value: the real smss accepts the connection only when it is 0x110 (the length csrss created its
+    // SbApiPort with, as the caller compares it), so report that.
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0x110);
     memset(&m, 0, sizeof m);
     m.pid = procs[curproc].pid;
     m.tid = rd32(K.cpu.tpidrurw + 0x24);
