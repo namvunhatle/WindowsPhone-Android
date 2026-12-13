@@ -394,7 +394,14 @@ static const char *symbolize(uint32_t a, char *buf, size_t n)
     const module *m = module_of(a);
     const symbol *best = NULL;
 
-    if (!m) { snprintf(buf, n, "0x%08x", a); return buf; }
+    if (!m) {
+        extern const module *view_of(uint32_t a);
+        const module *v = view_of(a);
+
+        if (v) { snprintf(buf, n, "%s+0x%x", strrchr(v->name, '/') ? strrchr(v->name, '/') + 1 : v->name, a - v->base); return buf; }
+        snprintf(buf, n, "0x%08x", a);
+        return buf;
+    }
     if (strcasecmp(m->name, "ntdll.dll") == 0)
         for (size_t j = 0; j < K.nsyms; j++)
             if (K.syms[j].addr <= a && (!best || K.syms[j].addr > best->addr)) best = &K.syms[j];
@@ -1718,8 +1725,15 @@ static int resolve_unbound(void *ctx, const char *dll, const char *name, uint16_
     return PE_RESOLVE_KEEP;                                // the loader in the guest snaps the imports
 }
 
-static module views[16];
+#define MAX_VIEWS 128
+static module views[MAX_VIEWS];
 static int nviews;
+const module *view_of(uint32_t a)
+{
+    for (int i = nviews - 1; i >= 0; i--)
+        if (a >= views[i].base && a < views[i].base + views[i].size) return &views[i];
+    return NULL;
+}
 static void fill_image_information(uint32_t at, const char *host);
 
 // Is [base, base+size) free in the running process: inside guest memory and clear of its loaded modules and views?
@@ -1756,7 +1770,7 @@ static uint32_t map_image_view(const object *o, uint32_t pbase, uint32_t pview)
     rc = pe_map(file, len, K.cpu.mem + base, info.size_of_image, base, resolve_unbound, NULL);
     free(file);
     if (rc != PE_OK) { fprintf(stderr, "nt-boot: image view of \"%s\": pe_map status %d\n", o->host, rc); return 0xC000007Bu; }
-    if (nviews < 16) {
+    if (nviews < MAX_VIEWS) {
         snprintf(views[nviews].name, sizeof views[nviews].name, "%s", o->host);
         views[nviews].base = base; views[nviews].size = info.size_of_image; views[nviews].entry = 0;
         nviews++;
@@ -2224,11 +2238,14 @@ static uint32_t sys_terminate_process(kernel *k)
         uint32_t sp = K.cpu.r[13];
         char buf[160];
 
-        fprintf(stderr, "nt-boot: fail fast in pid %#x, code words at r1 %#x; code addresses on the stack:\n", procs[pi].pid, K.cpu.r[1]);
+        fprintf(stderr, "nt-boot: fail fast in pid %#x, code words at r1 %#x, lr %s; code addresses on the stack:\n", procs[pi].pid, K.cpu.r[1], symbolize(K.cpu.r[14], buf, sizeof buf));
+        for (int mi = 0; mi < procs[pi].nmods; mi++)
+            fprintf(stderr, "    module %-24s %#x size %#x\n", procs[pi].mods[mi].name, procs[pi].mods[mi].base, procs[pi].mods[mi].size);
         for (uint32_t i = 0; i < 160 && in_guest(sp + 4 * i, 4); i++) {
             const char *sym = symbolize(rd32(sp + 4 * i), buf, sizeof buf);
 
             if (sym && strncmp(sym, "0x", 2) != 0) fprintf(stderr, "    [sp+%#x] %s\n", 4 * i, sym);
+            else if (rd32(sp + 4 * i) >= 0x6a000000u && rd32(sp + 4 * i) < 0x6b000000u) fprintf(stderr, "    [sp+%#x] ntdll %#x\n", 4 * i, rd32(sp + 4 * i));
         }
     }
     process_terminate(pi, arg(1));
