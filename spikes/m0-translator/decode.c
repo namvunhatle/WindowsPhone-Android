@@ -545,6 +545,127 @@ static void decode_multiply(uint16_t hw1, uint16_t hw2, thumb_insn *d)
     else unsupported(d);
 }
 
+// VFP load/store and register transfers (coprocessors 10 and 11). Register fields are flat indices: a single is
+// Vx:bit (0..31), a double is bit:Vx (0..31). Only the VFPv3/v4 subset the interpreter executes is decoded.
+static void decode_vfp(uint16_t hw1, uint16_t hw2, thumb_insn *d)
+{
+    unsigned dbl = BITS(hw2, 8, 8), vd = BITS(hw2, 15, 12), dbit = BITS(hw1, 6, 6);
+    unsigned vn = BITS(hw1, 3, 0), nbit = BITS(hw2, 7, 7), mbit = BITS(hw2, 5, 5), vm = BITS(hw2, 3, 0);
+#define VREG(v, b) (dbl ? ((b) << 4) | (v) : ((v) << 1) | (b))
+#define VSINGLE(v, b) (((v) << 1) | (b))
+#define VDOUBLE(v, b) (((b) << 4) | (v))
+
+    if (BITS(hw2, 11, 9) != 5) { unsupported(d); return; }
+    d->sh = (uint8_t)dbl;
+    if (BITS(hw1, 10, 9) == 2) { // 1110 110x: load/store, 64-bit transfers
+        unsigned p = BITS(hw1, 8, 8), u = BITS(hw1, 7, 7), w = BITS(hw1, 5, 5), l = BITS(hw1, 4, 4), imm8 = BITS(hw2, 7, 0);
+        unsigned rn = BITS(hw1, 3, 0);
+
+        if (BITS(hw1, 8, 5) == 2) { // vmov Rt, Rt2, Dm / Sm, Sm+1
+            if (BITS(hw2, 7, 6) != 0 || !BITS(hw2, 4, 4) || BITS(hw1, 3, 0) == 15 || BITS(hw2, 15, 12) == 15 ||
+                (!dbl && BITS(hw2, 3, 0) * 2 + mbit >= 31)) { unsupported(d); return; }
+            d->op = T_VMOV2;
+            d->rd = (uint8_t)BITS(hw2, 15, 12);
+            d->rs = (uint8_t)BITS(hw1, 3, 0);
+            d->rm = (uint8_t)VREG(vm, mbit);
+            d->imm = l;
+            return;
+        }
+        if (p && !w) { // vldr, vstr
+            d->op = l ? T_VLDR : T_VSTR;
+            d->rd = (uint8_t)VREG(vd, dbit);
+            d->rn = (uint8_t)rn;
+            d->add = (uint8_t)u;
+            d->imm = imm8 * 4;
+            return;
+        }
+        if ((!p && u) || (p && !u && w)) { // vldm/vstm increment after, decrement before; vpop, vpush
+            unsigned first = VREG(vd, dbit), count = dbl ? imm8 / 2 : imm8;
+
+            if (!count || (dbl && ((imm8 & 1) || count > 16)) || first + count > 32 || (rn == 15 && w)) { unsupported(d); return; }
+            d->op = l ? T_VLDM : T_VSTM;
+            d->rd = (uint8_t)first;
+            d->list = (uint16_t)count;
+            d->rn = (uint8_t)rn;
+            d->idx = (uint8_t)p;
+            d->add = (uint8_t)u;
+            d->wb = (uint8_t)w;
+            d->imm = imm8 * 4;
+            return;
+        }
+        unsupported(d);
+        return;
+    }
+    // 1110 1110: register transfer or data processing (1110 1111 is Advanced SIMD)
+    if (BITS(hw1, 8, 8)) { unsupported(d); return; }
+    if (BITS(hw2, 4, 4)) {
+        if (!dbl && BITS(hw1, 7, 5) == 0 && BITS(hw2, 6, 5) == 0 && vm == 0 && BITS(hw2, 15, 12) != 15) { // vmov Rt, Sn
+            d->op = T_VMOVRS;
+            d->rd = (uint8_t)BITS(hw2, 15, 12);
+            d->rn = (uint8_t)VSINGLE(vn, nbit);
+            d->imm = BITS(hw1, 4, 4);
+            return;
+        }
+        unsupported(d);
+        return;
+    }
+    {
+        unsigned pqr = BITS(hw1, 7, 7) << 2 | BITS(hw1, 5, 4), op = BITS(hw2, 6, 6);
+
+        d->op = T_VFP;
+        d->rd = (uint8_t)VREG(vd, dbit);
+        d->rn = (uint8_t)VREG(vn, nbit);
+        d->rm = (uint8_t)VREG(vm, mbit);
+        switch (pqr) {
+        case 0: d->rs = op ? VF_MLS : VF_MLA; return;
+        case 1: d->rs = op ? VF_NMLA : VF_NMLS; return;
+        case 2: d->rs = op ? VF_NMUL : VF_MUL; return;
+        case 3: d->rs = op ? VF_SUB : VF_ADD; return;
+        case 4: if (!op) { d->rs = VF_DIV; return; } break;
+        case 7:
+            if (!BITS(hw2, 7, 6) && !mbit) { // vmov immediate
+                d->rs = VF_MOVI;
+                d->imm = (vn << 4) | vm;
+                return;
+            }
+            if (!op) break;
+            switch (vn) {
+            case 0: d->rs = nbit ? VF_ABS : VF_MOV; return;
+            case 1: d->rs = nbit ? VF_SQRT : VF_NEG; return;
+            case 4: case 5:
+                if (vn == 5 && (vm || mbit)) break;
+                d->rs = VF_CMP;
+                d->imm = (vn == 5) | (nbit << 1);
+                return;
+            case 7:
+                if (!nbit) break;
+                d->rs = VF_CVT_FF;
+                d->rd = (uint8_t)(dbl ? VSINGLE(vd, dbit) : VDOUBLE(vd, dbit));
+                d->rm = (uint8_t)(dbl ? VDOUBLE(vm, mbit) : VSINGLE(vm, mbit));
+                return;
+            case 8:
+                d->rs = VF_CVT_IF;
+                d->rm = (uint8_t)VSINGLE(vm, mbit);
+                d->imm = nbit;
+                return;
+            case 12: case 13:
+                d->rs = VF_CVT_FI;
+                d->rd = (uint8_t)VSINGLE(vd, dbit);
+                d->imm = (vn == 13) | (nbit << 1);
+                return;
+            default: break;
+            }
+            break;
+        default: break; // fused multiply-add, vmaxnm, vrint, ...
+        }
+        unsupported(d);
+        d->rd = d->rn = d->rm = d->rs = 0;
+    }
+#undef VREG
+#undef VSINGLE
+#undef VDOUBLE
+}
+
 static void decode32(uint16_t hw1, uint16_t hw2, thumb_insn *d)
 {
     d->len = 4;
@@ -563,8 +684,10 @@ static void decode32(uint16_t hw1, uint16_t hw2, thumb_insn *d)
             d->op = BITS(hw1, 4, 4) ? T_MRC : T_MCR; // mrc/mcr p15
             d->rd = (uint8_t)BITS(hw2, 15, 12);
             d->imm = (BITS(hw1, 7, 5) << 12) | (BITS(hw1, 3, 0) << 8) | (BITS(hw2, 7, 5) << 4) | BITS(hw2, 3, 0);
+        } else if (BITS(hw1, 10, 9) >= 2) {
+            decode_vfp(hw1, hw2, d); // VFP; other coprocessors and NEON data processing stay unsupported
         } else {
-            unsupported(d); // other coprocessor, VFP, NEON
+            unsupported(d);
         }
         break;
     case 2: // 11110

@@ -106,7 +106,9 @@ static const decode_case decode_cases[] = {
     D("mrc p15, 0, r0, c13, c0, 2", 0xee1d, 0x0f50, C_RD | C_IMM, .op = T_MRC, .len = 4, .rd = 0, .imm = 0x0d20),
     D("vmrs r3, fpscr", 0xeef1, 0x3a10, C_RD | C_IMM, .op = T_VMRS, .len = 4, .rd = 3, .imm = 1),
     D("vmsr fpscr, r2", 0xeee1, 0x2a10, C_RD | C_IMM, .op = T_VMSR, .len = 4, .rd = 2, .imm = 1),
-    D("vadd.f32 s0, s1, s2", 0xee30, 0x0a81, 0, .op = T_UNSUPPORTED, .len = 4),
+    D("vfma.f32 s0, s1, s2", 0xeea0, 0x0a81, 0, .op = T_UNSUPPORTED, .len = 4),
+    D("vpush {d0-d7}", 0xed2d, 0x0b10, C_RD | C_RN | C_IMM, .op = T_VSTM, .len = 4, .rd = 0, .rn = 13, .imm = 0x40),
+    D("vadd.f32 s0, s1, s2", 0xee30, 0x0a81, C_RD | C_RN | C_RM, .op = T_VFP, .len = 4, .rd = 0, .rn = 1, .rm = 2),
     D("mrs r0, apsr", 0xf3ef, 0x8000, C_RD, .op = T_MRS, .len = 4, .rd = 0),
     D("msr apsr_nzcvq, r1", 0xf381, 0x8800, C_RN | C_IMM, .op = T_MSR, .len = 4, .rn = 1, .imm = 2),
     D("ssat r0, #8, r1", 0xf301, 0x0007, C_RD | C_RN, .op = T_SSAT, .len = 4, .rd = 0, .rn = 1),
@@ -159,7 +161,9 @@ static void test_decoder_sweep(void)
         seed = seed * 1664525u + 1013904223u;
         uint16_t hw1 = (uint16_t)(0xe800 | (seed >> 16 & 0x1fff)), hw2 = (uint16_t)(seed * 2654435761u >> 16);
         thumb_decode(hw1, hw2, &d);
-        if (!(d.len == 4 && d.op < T_OP_COUNT && d.rd < 16 && d.rn < 16 && d.rm < 16 && d.rs < 16)) {
+        unsigned lim = (d.op >= T_VLDR && d.op <= T_VFP) ? 32 : 16; // VFP register fields are flat indices 0..31
+
+        if (!(d.len == 4 && d.op < T_OP_COUNT && d.rd < lim && d.rn < lim && d.rm < lim && d.rs < lim)) {
             CHECK(0, "sweep32 0x%04x 0x%04x", hw1, hw2);
             break;
         }
@@ -338,7 +342,7 @@ static const exec_case exec_cases[] = {
   { "itt hi; movhi r0, #1; movhi r1, #2", .code = {0xbf84, 0x2001, 0x2102}, .ncode = 3, .steps = 3, .in = {{1, 0x9}, {2, 0x9}}, .flags_in = "C", .out = {{1, 0x1}, {2, 0x2}}, .flags_out = "C", },
   { "it eq; addeq r0, r0, #1; adds r1, r1, #1", .code = {0xbf08, 0x1c40, 0x1c49}, .ncode = 3, .steps = 3, .in = {{1, 0x1}, {2, 0xffffffff}}, .flags_in = "Z", .out = {{1, 0x2}, {2, 0x0}}, .flags_out = "ZC", },
   { "it ne; movne r0, #7; movs r1, #0", .code = {0xbf18, 0x2007, 0x2100}, .ncode = 3, .steps = 3, .in = {{2, 0x3}}, .flags_in = "Z", .out = {{2, 0x0}}, .flags_out = "Z", },
-  { "vadd.f32 s0, s1, s2", .code = {0xee30, 0x0a81}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
+  { "vfma.f32 s0, s1, s2", .code = {0xeea0, 0x0a81}, .ncode = 2, .steps = 1, .flags_out = "", .step = STEP_UNSUPPORTED, },
   { "mrs r0, apsr", .code = {0xf3ef, 0x8000}, .ncode = 2, .steps = 1, .flags_in = "NC", .out = {{1, 0xa0000000}}, .flags_out = "NC", },
   { "msr apsr_nzcvq, r1", .code = {0xf381, 0x8800}, .ncode = 2, .steps = 1, .in = {{2, 0x50000000}}, .flags_out = "ZV", },
   { "vld1.8 {d0-d1}, [r1]!", .code = {0xf921, 0x0a0d}, .ncode = 2, .steps = 1, .in = {{2, 0x1000}}, .out = {{2, 0x1010}}, .flags_out = "", .mem_in = {{0x1000, 0x11223344}}, },
@@ -464,6 +468,176 @@ static void test_cp15(void)
     CHECK(thumb_run_one(&c) == STEP_UNSUPPORTED, "other cp15 registers are unsupported");
 }
 
+// VFP: load/store, register transfers and arithmetic. Encodings from llvm-mc --triple=thumbv7 -mattr=+vfp4.
+typedef struct { const char *text; uint16_t code[2]; } vfp_insn;
+
+static void s_poke(thumb_cpu *c, unsigned n, uint32_t v) { unsigned sh = 32 * (n & 1); c->d[n >> 1] = (c->d[n >> 1] & ~(0xffffffffull << sh)) | ((uint64_t)v << sh); }
+static uint32_t s_peek(const thumb_cpu *c, unsigned n) { return (uint32_t)(c->d[n >> 1] >> (32 * (n & 1))); }
+static float fbits(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
+static uint32_t bitsf(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+static double dbits(uint64_t b) { double f; memcpy(&f, &b, 8); return f; }
+static uint64_t bitsd(double f) { uint64_t b; memcpy(&b, &f, 8); return b; }
+
+static void vfp_run(thumb_cpu *c, const vfp_insn *i)
+{
+    memcpy(c->mem + CODE_ADDR, i->code, 4);
+    c->r[15] = CODE_ADDR;
+    CHECK(thumb_run_one(c) == STEP_OK && c->r[15] == CODE_ADDR + 4, "%s executes", i->text);
+}
+
+static void test_vfp(void)
+{
+    static uint8_t mem[MEM_SIZE];
+    thumb_cpu c;
+
+    memset(&c, 0, sizeof c);
+    c.mem = mem;
+    c.mem_size = sizeof mem;
+
+    // vpush {d0-d7} then vpop {d0-d7}: round trip through the stack
+    for (int i = 0; i < 8; i++) c.d[i] = 0x1111111100000000ull * (i + 1) + i;
+    c.r[13] = 0x8000;
+    vfp_run(&c, &(vfp_insn){ "vpush {d0-d7}", {0xed2d, 0x0b10} });
+    CHECK(c.r[13] == 0x8000 - 64, "vpush moves sp down 64 (%x)", c.r[13]);
+    CHECK(memcmp(mem + 0x8000 - 64, &c.d[0], 8) == 0 && memcmp(mem + 0x8000 - 8, &c.d[7], 8) == 0, "vpush stores d0 lowest, d7 highest");
+    for (int i = 0; i < 8; i++) c.d[i] = 0;
+    vfp_run(&c, &(vfp_insn){ "vpop {d0-d7}", {0xecbd, 0x0b10} });
+    CHECK(c.r[13] == 0x8000 && c.d[0] == 0x1111111100000000ull && c.d[7] == 0x8888888800000007ull, "vpop restores d0-d7");
+
+    // vpush {s16-s19}: singles share the D registers
+    for (int i = 0; i < 4; i++) s_poke(&c, 16 + i, 0xa0 + i);
+    vfp_run(&c, &(vfp_insn){ "vpush {s16-s19}", {0xed2d, 0x8a04} });
+    CHECK(c.r[13] == 0x8000 - 16, "vpush singles moves sp down 16");
+    {
+        uint32_t w[4];
+
+        memcpy(w, mem + 0x8000 - 16, 16);
+        CHECK(w[0] == 0xa0 && w[1] == 0xa1 && w[2] == 0xa2 && w[3] == 0xa3, "vpush singles order");
+    }
+    c.r[13] = 0x8000;
+
+    // vldr d1, [r2, #8]; vstr s3, [r1, #-4]
+    c.r[2] = 0x4000;
+    memcpy(mem + 0x4008, &(uint64_t){ 0x0123456789abcdefull }, 8);
+    vfp_run(&c, &(vfp_insn){ "vldr d1, [r2, #8]", {0xed92, 0x1b02} });
+    CHECK(c.d[1] == 0x0123456789abcdefull, "vldr d1");
+    c.r[1] = 0x5004;
+    s_poke(&c, 3, 0xcafe0001);
+    vfp_run(&c, &(vfp_insn){ "vstr s3, [r1, #-4]", {0xed41, 0x1a01} });
+    {
+        uint32_t w;
+
+        memcpy(&w, mem + 0x5000, 4);
+        CHECK(w == 0xcafe0001, "vstr s3 (%x)", w);
+    }
+
+    // vldmia r0!, {d2-d4}; vstmdb r1!, {s2-s3}
+    c.r[0] = 0x6000;
+    for (int i = 0; i < 24; i++) mem[0x6000 + i] = (uint8_t)(i + 1);
+    vfp_run(&c, &(vfp_insn){ "vldmia r0!, {d2-d4}", {0xecb0, 0x2b06} });
+    CHECK(c.r[0] == 0x6018 && c.d[2] == 0x0807060504030201ull && c.d[4] == 0x1817161514131211ull, "vldmia writes back");
+    c.r[1] = 0x7008;
+    vfp_run(&c, &(vfp_insn){ "vstmdb r1!, {s2-s3}", {0xed21, 0x1a02} });
+    CHECK(c.r[1] == 0x7000, "vstmdb writes back");
+
+    // register transfers
+    s_poke(&c, 5, 0x55aa);
+    vfp_run(&c, &(vfp_insn){ "vmov r0, s5", {0xee12, 0x0a90} });
+    CHECK(c.r[0] == 0x55aa, "vmov r0, s5");
+    c.r[1] = 0x1234;
+    vfp_run(&c, &(vfp_insn){ "vmov s6, r1", {0xee03, 0x1a10} });
+    CHECK((uint32_t)c.d[3] == 0x1234, "vmov s6, r1");
+    c.d[3] = 0x1122334455667788ull;
+    vfp_run(&c, &(vfp_insn){ "vmov r0, r1, d3", {0xec51, 0x0b13} });
+    CHECK(c.r[0] == 0x55667788 && c.r[1] == 0x11223344, "vmov r0, r1, d3");
+    c.r[2] = 0xdeadbeef; c.r[3] = 0x01020304;
+    vfp_run(&c, &(vfp_insn){ "vmov d4, r2, r3", {0xec43, 0x2b14} });
+    CHECK(c.d[4] == 0x01020304deadbeefull, "vmov d4, r2, r3");
+    vfp_run(&c, &(vfp_insn){ "vmov r0, r1, s2, s3", {0xec51, 0x0a11} });
+    CHECK(c.r[0] == s_peek(&c, 2) && c.r[1] == s_peek(&c, 3), "vmov r0, r1, s2, s3");
+
+    // arithmetic, singles
+    c.d[0] = c.d[1] = c.d[2] = 0;
+    s_poke(&c, 1, bitsf(1.5f)); s_poke(&c, 2, bitsf(2.25f));
+    vfp_run(&c, &(vfp_insn){ "vadd.f32 s0, s1, s2", {0xee30, 0x0a81} });
+    CHECK(fbits(s_peek(&c, 0)) == 3.75f, "vadd.f32");
+    s_poke(&c, 3, bitsf(0.5f));
+    vfp_run(&c, &(vfp_insn){ "vmla.f32 s0, s1, s2", {0xee00, 0x0a81} });
+    CHECK(fbits(s_peek(&c, 0)) == 3.75f + 1.5f * 2.25f, "vmla.f32");
+    vfp_run(&c, &(vfp_insn){ "vnmls.f32 s0, s1, s2", {0xee10, 0x0a81} });
+    CHECK(fbits(s_peek(&c, 0)) == -(3.75f + 1.5f * 2.25f) + 1.5f * 2.25f, "vnmls.f32");
+    vfp_run(&c, &(vfp_insn){ "vdiv.f32 s0, s1, s2", {0xee80, 0x0a81} });
+    CHECK(fbits(s_peek(&c, 0)) == 1.5f / 2.25f, "vdiv.f32");
+    vfp_run(&c, &(vfp_insn){ "vmov.f32 s0, #1.0", {0xeeb7, 0x0a00} });
+    CHECK(fbits(s_peek(&c, 0)) == 1.0f, "vmov.f32 #1.0");
+    vfp_run(&c, &(vfp_insn){ "vmov.f32 s1, s2", {0xeef0, 0x0a41} });
+    CHECK(s_peek(&c, 1) == bitsf(2.25f), "vmov.f32 s1, s2");
+    s_poke(&c, 1, bitsf(-2.0f));
+    vfp_run(&c, &(vfp_insn){ "vabs.f32 s0, s1", {0xeeb0, 0x0ae0} });
+    CHECK(fbits(s_peek(&c, 0)) == 2.0f, "vabs.f32");
+
+    // arithmetic, doubles
+    c.d[1] = bitsd(9.0); c.d[2] = bitsd(0.25);
+    vfp_run(&c, &(vfp_insn){ "vsub.f64 d0, d1, d2", {0xee31, 0x0b42} });
+    CHECK(dbits(c.d[0]) == 8.75, "vsub.f64");
+    vfp_run(&c, &(vfp_insn){ "vmul.f64 d0, d1, d2", {0xee21, 0x0b02} });
+    CHECK(dbits(c.d[0]) == 2.25, "vmul.f64");
+    vfp_run(&c, &(vfp_insn){ "vnmul.f64 d0, d1, d2", {0xee21, 0x0b42} });
+    CHECK(dbits(c.d[0]) == -2.25, "vnmul.f64");
+    vfp_run(&c, &(vfp_insn){ "vsqrt.f64 d0, d1", {0xeeb1, 0x0bc1} });
+    CHECK(dbits(c.d[0]) == 3.0, "vsqrt.f64");
+    vfp_run(&c, &(vfp_insn){ "vneg.f64 d0, d1", {0xeeb1, 0x0b41} });
+    CHECK(dbits(c.d[0]) == -9.0, "vneg.f64");
+    vfp_run(&c, &(vfp_insn){ "vmov.f64 d0, #-2.5", {0xeeb8, 0x0b04} });
+    CHECK(dbits(c.d[0]) == -2.5, "vmov.f64 #-2.5");
+    vfp_run(&c, &(vfp_insn){ "vmov.f64 d1, d2", {0xeeb0, 0x1b42} });
+    CHECK(dbits(c.d[1]) == 0.25, "vmov.f64 d1, d2");
+
+    // compare sets fpscr N Z C V; vmrs APSR_nzcv, fpscr copies them
+    s_poke(&c, 0, bitsf(1.0f)); s_poke(&c, 1, bitsf(2.0f));
+    vfp_run(&c, &(vfp_insn){ "vcmp.f32 s0, s1", {0xeeb4, 0x0a60} });
+    CHECK((c.fpscr >> 28) == 0x8, "vcmp less -> N (%x)", c.fpscr >> 28);
+    vfp_run(&c, &(vfp_insn){ "vcmp.f32 s1, s0", {0xeef4, 0x0a40} });
+    CHECK((c.fpscr >> 28) == 0x2, "vcmp greater -> C (%x)", c.fpscr >> 28);
+    s_poke(&c, 1, bitsf(1.0f));
+    vfp_run(&c, &(vfp_insn){ "vcmp.f32 s0, s1", {0xeeb4, 0x0a60} });
+    CHECK((c.fpscr >> 28) == 0x6, "vcmp equal -> Z C");
+    c.d[0] = bitsd(0.0 / 0.0 * 1.0 + 0.0 * 0.0 / (c.d[7] ? 1.0 : 0.0));
+    vfp_run(&c, &(vfp_insn){ "vcmp.f64 d0, #0", {0xeeb5, 0x0b40} });
+    CHECK((c.fpscr >> 28) == 0x3, "vcmp with NaN -> C V (%x)", c.fpscr >> 28);
+
+    // conversions
+    s_poke(&c, 1, bitsf(2.5f));
+    vfp_run(&c, &(vfp_insn){ "vcvt.f64.f32 d0, s1", {0xeeb7, 0x0ae0} });
+    CHECK(dbits(c.d[0]) == 2.5, "vcvt.f64.f32");
+    c.d[1] = bitsd(-7.75);
+    vfp_run(&c, &(vfp_insn){ "vcvt.f32.f64 s0, d1", {0xeeb7, 0x0bc1} });
+    CHECK(fbits(s_peek(&c, 0)) == -7.75f, "vcvt.f32.f64");
+    s_poke(&c, 1, (uint32_t)-5);
+    vfp_run(&c, &(vfp_insn){ "vcvt.f32.s32 s0, s1", {0xeeb8, 0x0ae0} });
+    CHECK(fbits(s_peek(&c, 0)) == -5.0f, "vcvt.f32.s32");
+    s_poke(&c, 2, 0xfffffffeu);
+    vfp_run(&c, &(vfp_insn){ "vcvt.f64.u32 d0, s2", {0xeeb8, 0x0b41} });
+    CHECK(dbits(c.d[0]) == 4294967294.0, "vcvt.f64.u32");
+    s_poke(&c, 1, bitsf(-2.75f));
+    vfp_run(&c, &(vfp_insn){ "vcvt.s32.f32 s0, s1", {0xeebd, 0x0ae0} });
+    CHECK((int32_t)s_peek(&c, 0) == -2, "vcvt.s32.f32 truncates");
+    vfp_run(&c, &(vfp_insn){ "vcvtr.s32.f32 s0, s1", {0xeebd, 0x0a60} });
+    CHECK((int32_t)s_peek(&c, 0) == -3, "vcvtr.s32.f32 rounds to nearest");
+    c.d[1] = bitsd(-1.0);
+    vfp_run(&c, &(vfp_insn){ "vcvt.u32.f64 s0, d1", {0xeebc, 0x0bc1} });
+    CHECK(s_peek(&c, 0) == 0, "vcvt.u32.f64 saturates at 0");
+    c.d[1] = bitsd(1e20);
+    vfp_run(&c, &(vfp_insn){ "vcvt.u32.f64 s0, d1", {0xeebc, 0x0bc1} });
+    CHECK(s_peek(&c, 0) == 0xffffffffu, "vcvt.u32.f64 saturates high");
+
+    // a fault stays a fault
+    c.r[2] = MEM_SIZE - 4;
+    memcpy(mem + CODE_ADDR, (uint16_t[]){0xed92, 0x1b00}, 4);
+    c.r[15] = CODE_ADDR;
+    CHECK(thumb_run_one(&c) == STEP_MEM_FAULT && c.fault_addr == MEM_SIZE - 4, "vldr beyond memory faults");
+}
+
 // uadd8 sets GE, sel uses it; qadd saturates and sets Q.
 static void test_dsp(void)
 {
@@ -520,6 +694,7 @@ int main(void)
     test_executor();
     test_executor_random();
     test_cp15();
+    test_vfp();
     test_exclusive_dword();
     test_dsp();
     printf("%d checks, %d failed\n", checks, failures);

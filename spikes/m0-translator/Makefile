@@ -14,10 +14,10 @@ LIB     := decode.c exec.c
 all: $(BUILD)/m0-run $(BUILD)/test-thumb
 
 $(BUILD)/m0-run: m0-run.c $(LIB) thumb.h | $(BUILD)
-	$(CC) $(CFLAGS) $(WARN) m0-run.c $(LIB) -o $@
+	$(CC) $(CFLAGS) $(WARN) m0-run.c $(LIB) -o $@ -lm
 
 $(BUILD)/test-thumb: test-thumb.c $(LIB) thumb.h | $(BUILD)
-	$(CC) $(CFLAGS) $(WARN) test-thumb.c $(LIB) -o $@
+	$(CC) $(CFLAGS) $(WARN) test-thumb.c $(LIB) -o $@ -lm
 
 # Guest programs: the same workload.h as the host reference, built at several optimisation levels.
 $(BUILD)/guest-%: guest.c workload.h | $(BUILD)

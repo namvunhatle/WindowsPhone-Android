@@ -6,7 +6,7 @@ PE := ../m0-pe
 
 build/nt-boot: nt-boot.c hive.c hive.h hostfs.c hostfs.h ioq.c ioq.h ntime.c ntime.h $(TR)/decode.c $(TR)/exec.c $(TR)/thumb.h $(PE)/pe.c $(PE)/pe.h
 	mkdir -p build
-	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-boot.c hive.c hostfs.c ioq.c ntime.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@
+	$(CC) -O2 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -I$(TR) -I$(PE) nt-boot.c hive.c hostfs.c ioq.c ntime.c $(TR)/decode.c $(TR)/exec.c $(PE)/pe.c -o $@ -lm
 
 build/hive-test: test/hive_test.c hive.c hive.h
 	mkdir -p build
