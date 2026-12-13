@@ -3379,6 +3379,13 @@ static uint32_t sys_device_io_control_file(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// NtSetDefaultHardErrorPort(port): there is no hard-error server; csrss registers itself and the call is accepted.
+static uint32_t sys_set_default_hard_error_port(kernel *k)
+{
+    (void)k;
+    return ob_from_handle(arg(0)) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
 static uint32_t sys_alpc_create_port(kernel *k)
 {
     uint32_t st = ob_create(1, OB_PORT, "NtAlpcCreatePort");
@@ -3676,6 +3683,7 @@ static const svc_impl impls[] = {
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
+    { "NtSetDefaultHardErrorPort", sys_set_default_hard_error_port },
     { "NtReplyWaitReceivePort", sys_reply_wait_receive_port },
     { "NtCreatePort", sys_alpc_create_port }, // legacy LPC server port (csrsrv's SbApiPort): same object, same first two arguments
     { "NtDeviceIoControlFile", sys_device_io_control_file },
