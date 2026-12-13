@@ -1231,7 +1231,10 @@ static int is_virtual_device_path(const char *path)
 {
     static const char pipe[] = "\\Device\\NamedPipe", slot[] = "\\Device\\Mailslot";
 
-    return !strncasecmp(path, pipe, sizeof pipe - 1) || !strncasecmp(path, slot, sizeof slot - 1);
+    static const char condrv[] = "\\Device\\ConDrv";
+
+    return !strncasecmp(path, pipe, sizeof pipe - 1) || !strncasecmp(path, slot, sizeof slot - 1) ||
+           !strncasecmp(path, condrv, sizeof condrv - 1); // console driver: a handle with no behind it (conkbd opens \Device\ConDrv\Broker)
 }
 
 // IO_STATUS_BLOCK: Status, Information
@@ -1263,7 +1266,7 @@ static uint32_t file_open(const char *path, uint32_t disposition, uint32_t optio
         }
         o = ob_find(trimmed);
         if (o >= 0 && disposition == 2) return 0xC0000035u;                       // STATUS_OBJECT_NAME_COLLISION
-        if (o < 0 && (disposition == 1 || disposition == 4)) {
+        if (o < 0 && (disposition == 1 || disposition == 4) && strncasecmp(trimmed, "\\Device\\ConDrv", 14)) {
             if (strcasecmp(trimmed, "\\Device\\NamedPipe") && strcasecmp(trimmed, "\\Device\\Mailslot")) return STATUS_OBJECT_NAME_NOT_FOUND;
         }
         if (o < 0) { fprintf(stderr, "nt-boot: file \"%s\" (virtual)\n", trimmed); o = ob_add(OB_FILE, trimmed, NULL); }
@@ -1307,6 +1310,7 @@ static uint32_t sys_open_file(kernel *k)
     uint32_t st = oa_path(arg(2), path, sizeof path);
 
     (void)k;
+    if (st) fprintf(stderr, "nt-boot: NtOpenFile: object name not readable (status %#x, ObjectAttributes %#x, root %#x)\n", st, arg(2), in_guest(arg(2), 12) ? rd32(arg(2) + 4) : 0);
     return st ? st : file_open(path, 1, arg(5), arg(1), arg(0), arg(3));
 }
 
@@ -3757,6 +3761,25 @@ static int do_syscall(void)
         if (K.trace)
             fprintf(stderr, "svc %-34s tid %#x (%#x %#x %#x %#x %#x %#x) -> %#x\n", name, rd32(K.cpu.tpidrurw + 0x24),
                     a[0], a[1], a[2], a[3], a[4], a[5], result == 0xfffffffeu ? K.cpu.r[0] : result);
+        return 0;
+    }
+    if ((num & 0xf000u) == 0x1000u) {
+        // win32k service (shadow table): there is no window station or GDI behind it. Every call
+        // succeeds with 0 so csrss can go on; the first use of each number is logged.
+        static uint8_t seen[0x1000 / 8];
+        unsigned idx = num & 0xfffu;
+        unsigned slot = K.ring_n++ % 48;
+
+        if (!(seen[idx / 8] & (1u << (idx % 8)))) {
+            seen[idx / 8] |= (uint8_t)(1u << (idx % 8));
+            fprintf(stderr, "nt-boot: win32k stub service %#x (%#x %#x %#x %#x) caller %s -> 0\n", num, a[0], a[1], a[2], a[3],
+                    symbolize(K.cpu.r[14], caller, sizeof caller));
+        }
+        K.ring[slot].num = num;
+        memcpy(K.ring[slot].a, a, sizeof K.ring[slot].a);
+        K.ring[slot].result = 0;
+        K.ring[slot].lr = K.cpu.r[14];
+        K.cpu.r[0] = 0;
         return 0;
     }
     if (K.keep_going) {
