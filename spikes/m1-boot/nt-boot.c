@@ -3419,6 +3419,7 @@ typedef struct {
     uint32_t key;                      // its completion key
     uint32_t ctx;                      // server communication ports: the PortContext given to NtAlpcAcceptConnectPort
     uint32_t vbase, vsize;             // client ports (legacy connect): where the client's view was mapped in the server
+    int responder;                     // client ports: the kernel answers requests itself (rpc_respond), nobody serves the port
     amsg q[ALPC_QMAX];
     unsigned head, n;
 } alpcp;
@@ -3653,6 +3654,22 @@ static uint32_t sys_alpc_create_port(kernel *k)
     return st;
 }
 
+// NtAlpcQueryInformation(port, class, buffer, length, return length *): class 0 AlpcBasicInformation {Flags, SequenceNo, PortContext}.
+static uint32_t sys_alpc_query_information(kernel *k)
+{
+    object *o = ob_from_handle(arg(0));
+    uint32_t buf = arg(2), len = arg(3), ret = arg(4);
+
+    (void)k;
+    if (!o || o->type != OB_PORT) return STATUS_INVALID_HANDLE;
+    if (arg(1) != 0) return STATUS_INVALID_INFO_CLASS;
+    if (len < 12 || !in_guest(buf, 12)) return 0xC0000004u;
+    memset(K.cpu.mem + buf, 0, 12);
+    wr32(buf + 8, ap[o - objs].ctx);
+    if (ret && in_guest(ret, 4)) wr32(ret, 12);
+    return STATUS_SUCCESS;
+}
+
 // NtAlpcSetInformation(port, class, info, length): class 2 associates the port with an IO completion port
 // (ALPC_PORT_ASSOCIATE_COMPLETION_PORT: key, completion port handle). Other classes are accepted and ignored.
 static uint32_t sys_alpc_set_information(kernel *k)
@@ -3676,6 +3693,41 @@ static uint32_t sys_alpc_set_information(kernel *k)
 // NtAlpcConnectPort(handle *, UNICODE_STRING *name, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, flags,
 // server sid, PORT_MESSAGE *connection message, ULONG *buffer length, out attrs, in attrs, timeout *).
 // Queues the connection request and blocks until the server accepts or refuses it.
+static uint32_t rd32_buf(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
+static void wr32_buf(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
+
+// ---- the RPC server the kernel plays ------------------------------------------------------------
+// wininit reaches LSA through \RPC Control\lsapolicylookup (sechost!LsaLookupManageSidNameMapping). lsass.exe is not
+// running, so nt-boot answers the RPC itself. Only the calls wininit makes are known; the rest are logged.
+static int rpc_port_known(const char *name) { return strcasecmp(name, "lsapolicylookup") == 0; }
+
+// Build the answer to the message `m` of a client of such a port into `r`. 0: answered, else nothing to say.
+static int rpc_respond(const amsg *m, amsg *r)
+{
+    char line[1024], *q = line;
+
+    for (unsigned i = 0; i < m->len && i < 200; i++) q += snprintf(q, 4, " %02x", m->data[i]);
+    fprintf(stderr, "nt-boot: RPC request (%u bytes):%s\n", m->len, line);
+    if (K.trace) {
+        char b[160];
+        uint32_t fp = K.cpu.r[11];
+
+        fprintf(stderr, "    asked by: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+        for (int d = 0; d < 12 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+            fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+            if (rd32(fp) <= fp) break;
+            fp = rd32(fp);
+        }
+    }
+    memset(r, 0, sizeof *r);
+    r->type = ALPC_REPLY;
+    r->id = m->id;
+    r->len = m->len;
+    memcpy(r->data, m->data, m->len);
+    if (rd32_buf(m->data) == 0) r->data[0] = 2;                 // request -> response (guess)
+    return 0;
+}
+
 static uint32_t alpc_connect_impl(uint32_t name)
 {
     uint32_t ph = arg(0), msg = arg(6), st;
@@ -3689,6 +3741,20 @@ static uint32_t alpc_connect_impl(uint32_t name)
     server = ob_find(path);
     fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\"%s\n", path, server < 0 ? " (not found)" : "");
     alpc_dump("connect", msg, arg(4));
+    if (server < 0 && strncasecmp(path, "\\RPC Control\\", 13) == 0 && rpc_port_known(path + 13)) {
+        // An RPC server the kernel plays (lsass.exe is not running): accept at once, answer the requests in rpc_respond().
+        int sp;
+
+        if ((c = ob_add(OB_PORT, "", NULL)) < 0 || (sp = ob_add(OB_PORT, "", NULL)) < 0) return 0xC000009Au;
+        alpc_new(c, 3);
+        alpc_new(sp, 2);
+        ap[c].peer = sp;
+        ap[sp].peer = c;
+        ap[c].responder = 1;
+        if ((st = put_handle(ph, c))) return st;
+        fprintf(stderr, "nt-boot: NtAlpcConnectPort \"%s\": RPC port played by the kernel, connection accepted\n", path);
+        return STATUS_SUCCESS;
+    }
     if (server < 0 || ap[server].kind != 1) {
         if (K.trace) {                                   // who asked: the r11 frame chain (push {r11, lr}; mov r11, sp)
             uint32_t fp = K.cpu.r[11];
@@ -3790,9 +3856,6 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
     (void)k;
     return alpc_accept(ob_from_handle(arg(1)), arg(0), arg(5), arg(6), (int)(arg(8) & 0xff));
 }
-
-static uint32_t rd32_buf(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
-static void wr32_buf(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
 
 static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout);
 
@@ -3925,6 +3988,16 @@ static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t
             m.from = po;
             wr32(send + 0x10, m.id);
             if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
+            if (ap[po].responder) {                                      // the kernel plays the server: answer at once
+                amsg r;
+
+                if (rpc_respond(&m, &r) == 0 && recv) {
+                    uint32_t st = alpc_deliver(cur, recv, lenp, attrs, &r);
+
+                    return st ? st : STATUS_SUCCESS;
+                }
+                return STATUS_SUCCESS;
+            }
             alpc_post(ap[po].peer, &m);
             if (also_ti >= 0 && !also_msgid && m.len >= 28 && rd32_buf(m.data) == 3) {
                 // smss tells csrss about the process it just created (SbCreateProcess: process and thread handle, client id, entry
@@ -4174,6 +4247,7 @@ static const svc_impl impls[] = {
     { "NtDuplicateObject", sys_duplicate_object },
     { "NtQueryDirectoryObject", sys_query_directory_object },
     { "NtAlpcSetInformation", sys_alpc_set_information },
+    { "NtAlpcQueryInformation", sys_alpc_query_information },
     { "NtAlpcAcceptConnectPort", sys_alpc_accept_connect_port },
     { "NtAlpcOpenSenderProcess", sys_alpc_open_sender_process },
     { "NtAlpcImpersonateClientOfPort", sys_ok },
