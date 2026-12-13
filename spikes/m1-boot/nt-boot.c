@@ -2331,6 +2331,18 @@ static uint32_t sys_allocate_luid(kernel *k)
     return STATUS_SUCCESS;
 }
 
+// NtQueryWnfStateData(state name *, type id *, explicit scope, change stamp *, buffer, buffer size *): nothing publishes a WNF state
+// here, so every state reads as never updated: change stamp 0, no data.
+static uint32_t sys_query_wnf_state_data(kernel *k)
+{
+    (void)k;
+    if (K.trace) fprintf(stderr, "nt-boot: NtQueryWnfStateData state %#x:%#x (never published)\n", in_guest(arg(0), 8) ? rd32(arg(0)) : 0,
+                         in_guest(arg(0), 8) ? rd32(arg(0) + 4) : 0);
+    if (arg(3) && in_guest(arg(3), 4)) wr32(arg(3), 0);
+    if (arg(5) && in_guest(arg(5), 4)) wr32(arg(5), 0);
+    return STATUS_SUCCESS;
+}
+
 // NtSetTimer2(timer, due time *, period *, parameters *): timers are plain objects here and never fire; the call is accepted so the
 // thread pool (TpSetTimer) goes on. Only long timeouts have been seen (a 30 s relative due time from dwminit).
 static uint32_t sys_set_timer2(kernel *k)
@@ -4309,6 +4321,10 @@ static const svc_impl impls[] = {
     { "NtCreateTimer2", sys_create_object },
     { "NtSetTimer2", sys_set_timer2 },
     { "NtAllocateLocallyUniqueId", sys_allocate_luid },
+    { "NtQueryWnfStateData", sys_query_wnf_state_data },
+    { "NtSubscribeWnfStateChange", sys_ok },            // subscriptions are accepted and never fire
+    { "NtUnsubscribeWnfStateChange", sys_ok },
+    { "NtSetWnfProcessNotificationEvent", sys_ok },     // WNF notifications never come: nothing publishes states
     { "NtCancelTimer2", sys_ok },
     { "NtSetInformationWorkerFactory", sys_set_information_worker_factory },
     { "NtShutdownWorkerFactory", sys_ok },

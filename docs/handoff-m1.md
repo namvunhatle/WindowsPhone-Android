@@ -145,4 +145,10 @@ Update 2026-12-13 (the LSA RPC call goes through; wininit runs on):
   New processes get csrss's +0x248 as the kernel does.
 - New: `NtSetTimer2` (accepted, timers never fire), `NtAllocateLocallyUniqueId`, `NtQuerySystemInformation` 0x7b, `NtQueryInformationProcess`
   classes 1 and 3, token classes 0x28 and 0x2a, worker factory limit 64, `-t` prints the caller chain of an error exit of a process.
-- Where it stops now: wininit exits with status 0xe after `NtQueryWnfStateData` (not implemented) and a `NtQueryInformationProcess` class 64.
+- `RpcServerRegisterIfEx` (the `WMsgK` interface, called from wininit's init function at `wininit.exe+0x8b70`) returned `RPC_S_OUT_OF_MEMORY` (0xe)
+  because rpcrt4 subscribes to a WNF state: `NtQueryWnfStateData` (every state reads as never published), `NtSubscribeWnfStateChange`,
+  `NtUnsubscribeWnfStateChange` and `NtSetWnfProcessNotificationEvent` are accepted now and nothing ever fires.
+- Where it stops now: wininit goes on into minuser (the compositor branch, `dwminit`), makes win32k calls (stubbed to 0, e.g. service 0x114f
+  with `(2, 0, ptr, -1)` from `minuser.dll+0x1a4cd`) and `minuser.dll+0x2c019` calls `RaiseFailFastException` (hard error 0xd0000602). The
+  stubbed win32k service whose answer it checks is not known yet; `NtQueryWnfStateNameInformation` is also still unimplemented
+  (`kernelbase.dll+0x11638b`).
