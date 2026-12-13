@@ -2205,6 +2205,49 @@ static uint32_t sys_query_information_token(kernel *k)
         if (ret && in_guest(ret, 4)) wr32(ret, 20);
         return STATUS_SUCCESS;
     }
+    if (cls == 4 || cls == 5) {                                          // TokenOwner, TokenPrimaryGroup: {Sid *}, then the sid
+        if (len < 16 || !in_guest(buf, 16)) { if (ret && in_guest(ret, 4)) wr32(ret, 16); return 0xC0000023u; }
+        wr32(buf, buf + 4);
+        memcpy(K.cpu.mem + buf + 4, system_sid, sizeof system_sid);
+        if (ret && in_guest(ret, 4)) wr32(ret, 16);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 25) {                                                     // TokenIntegrityLevel: {Sid *, Attributes}, then S-1-16-16384 (system)
+        static const uint8_t system_il[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0, 0x40, 0, 0 };
+
+        if (len < 20 || !in_guest(buf, 20)) { if (ret && in_guest(ret, 4)) wr32(ret, 20); return 0xC0000023u; }
+        wr32(buf, buf + 8);
+        wr32(buf + 4, 0x60);                                             // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+        memcpy(K.cpu.mem + buf + 8, system_il, sizeof system_il);
+        if (ret && in_guest(ret, 4)) wr32(ret, 20);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 6) {                                                      // TokenDefaultDacl: {Acl *}, then an ACL granting SYSTEM everything
+        if (len < 32 || !in_guest(buf, 32)) { if (ret && in_guest(ret, 4)) wr32(ret, 32); return 0xC0000023u; }
+        memset(K.cpu.mem + buf, 0, 32);
+        wr32(buf, buf + 4);
+        K.cpu.mem[buf + 4] = 2;                                          // AclRevision
+        K.cpu.mem[buf + 6] = 28;                                         // AclSize
+        K.cpu.mem[buf + 8] = 1;                                          // AceCount
+        K.cpu.mem[buf + 12] = 0;                                         // ACCESS_ALLOWED_ACE_TYPE
+        K.cpu.mem[buf + 14] = 20;                                        // AceSize
+        wr32(buf + 16, 0x10000000u);                                     // GENERIC_ALL
+        memcpy(K.cpu.mem + buf + 20, system_sid, sizeof system_sid);
+        if (ret && in_guest(ret, 4)) wr32(ret, 32);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 41) {                                                     // TokenProcessTrustLevel: {Sid *} with no trust level
+        if (len < 4 || !in_guest(buf, 4)) { if (ret && in_guest(ret, 4)) wr32(ret, 4); return 0xC0000023u; }
+        wr32(buf, 0);
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 2 || cls == 3) {                                          // TokenGroups, TokenPrivileges: a count of 0
+        if (len < 4 || !in_guest(buf, 4)) { if (ret && in_guest(ret, 4)) wr32(ret, 4); return 0xC0000023u; }
+        wr32(buf, 0);
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
+        return STATUS_SUCCESS;
+    }
     if (cls == 12 || cls == 15 || cls == 18 || cls == 20 || cls == 24 || cls == 29) { // one ULONG: session id, sandbox inert, elevation type,
         if (len < 4 || !in_guest(buf, 4)) {                                              // elevation, virtualization allowed, is AppContainer
             if (ret && in_guest(ret, 4)) wr32(ret, 4);
@@ -3583,15 +3626,14 @@ static uint32_t sys_alpc_set_information(kernel *k)
 // NtAlpcConnectPort(handle *, UNICODE_STRING *name, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, flags,
 // server sid, PORT_MESSAGE *connection message, ULONG *buffer length, out attrs, in attrs, timeout *).
 // Queues the connection request and blocks until the server accepts or refuses it.
-static uint32_t sys_alpc_connect_port(kernel *k)
+static uint32_t alpc_connect_impl(uint32_t name)
 {
-    uint32_t ph = arg(0), name = arg(1), msg = arg(6), st;
+    uint32_t ph = arg(0), msg = arg(6), st;
     char path[192];
     int server, c;
     amsg m;
     thread *t = &thr[cur];
 
-    (void)k;
     if (!in_guest(ph, 4)) return STATUS_ACCESS_VIOLATION;
     ustr_read(name, path, sizeof path);
     server = ob_find(path);
@@ -3613,6 +3655,16 @@ static uint32_t sys_alpc_connect_port(kernel *k)
     t->out[0] = msg; t->out[1] = arg(7); t->out[2] = 0;
     alpc_post(server, &m);
     return SVC_BLOCKED;
+}
+
+static uint32_t sys_alpc_connect_port(kernel *k) { (void)k; return alpc_connect_impl(arg(1)); }
+
+// NtAlpcConnectPortEx: the port name comes from the OBJECT_ATTRIBUTES (ObjectName at +8) of the connection port.
+static uint32_t sys_alpc_connect_port_ex(kernel *k)
+{
+    (void)k;
+    if (!in_guest(arg(1), 12)) return STATUS_ACCESS_VIOLATION;
+    return alpc_connect_impl(rd32(arg(1) + 8));
 }
 
 // NtAlpcAcceptConnectPort(handle *, connection port, flags, OBJECT_ATTRIBUTES *, ALPC_PORT_ATTRIBUTES *, context,
@@ -3960,6 +4012,7 @@ static const svc_impl impls[] = {
     { "NtCreatePort", sys_alpc_create_port }, // legacy LPC server port (csrsrv's SbApiPort): same object, same first two arguments
     { "NtDeviceIoControlFile", sys_device_io_control_file },
     { "NtAlpcConnectPort", sys_alpc_connect_port },
+    { "NtAlpcConnectPortEx", sys_alpc_connect_port_ex },
     { "NtAlpcSendWaitReceivePort", sys_alpc_send_wait_receive_port },
     { "NtCreateWaitCompletionPacket", sys_create_object },
     { "NtCreateIoCompletion", sys_create_io_completion },
