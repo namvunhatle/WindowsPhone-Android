@@ -518,12 +518,16 @@ static void ob_seed(void)
 {
     // What exists before smss runs. smss creates \Windows, \RPC Control, \Sessions and the rest itself.
     // \KnownDlls is created by smss on a real system, but this ntdll refuses to start without it.
-    static const char *dirs[] = { "\\", "\\KnownDlls", "\\Device", "\\KernelObjects", "\\ObjectTypes", "\\Driver", "\\GLOBAL??", "\\??" };
+    static const char *dirs[] = { "\\", "\\KnownDlls", "\\Device", "\\KernelObjects", "\\ObjectTypes", "\\Driver", "\\GLOBAL??", "\\??", "\\Security" };
 
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) ob_add(OB_DIR, dirs[i], NULL);
     ob_add(OB_LINK, "\\KnownDlls\\KnownDllPath", "C:\\Windows\\System32");
     ob_add(OB_LINK, "\\SystemRoot", "\\Device\\BootDevice\\Windows");
     objs[ob_add(OB_EVENT, "\\Device\\VolumesSafeForWriteAccess", NULL)].signaled = 1;
+    // The kernel creates these notification events for lsass.exe and the services that wait on it (not signaled).
+    ob_add(OB_EVENT, "\\Security\\LSA_AUTHENTICATION_INITIALIZED", NULL);
+    ob_add(OB_EVENT, "\\Security\\LSA_RPC_SERVER_ACTIVE", NULL);
+    ob_add(OB_EVENT, "\\Security\\SAM_SERVICE_STARTED", NULL);
 }
 
 // Read a UNICODE_STRING at `us` in `mem` as ASCII (the firmware's paths and command lines are ASCII).
@@ -2048,6 +2052,8 @@ static void fill_image_information(uint32_t at, const char *host)
 static const char *also_program;
 static int also_done;
 static const char *force_host;
+static uint32_t also_pid, also_tid, also_entry, also_ph, also_th, also_msgid;   // the -a process, as the SB message names it
+static int also_ti = -1;
 
 static uint32_t sys_create_user_process(kernel *k)
 {
@@ -2139,7 +2145,7 @@ static uint32_t sys_create_user_process(kernel *k)
     p->image_base = image_base;
 
     // The first thread starts at the image entry, as the kernel's does, with PEB as its argument.
-    if ((ti = thread_create(pi, procs[pi].mods[procs[pi].nmods - 1].entry, PEB, 0, (!force_host && (arg(7) & 1) != 0), -1)) < 0) {
+    if ((ti = thread_create(pi, procs[pi].mods[procs[pi].nmods - 1].entry, PEB, 0, (force_host || (arg(7) & 1) != 0), -1)) < 0) {
         st = 0xC000009Au;
         goto fail;
     }
@@ -2171,6 +2177,10 @@ static uint32_t sys_create_user_process(kernel *k)
                 if (ret && in_guest(ret, 4)) wr32(ret, 0x30);
             }
         }
+    }
+    if (force_host) {
+        also_pid = p->pid; also_tid = thread_id_of(ti); also_ti = ti; also_entry = p->mods[p->nmods - 1].entry;
+        also_ph = rd32(ph); also_th = rd32(th);
     }
     fprintf(stderr, "nt-boot: NtCreateUserProcess \"%s\" -> process %#x, thread %#x, image %#x%s\n", image, p->pid, thread_id_of(ti),
             image_base, (arg(7) & 1) ? " (suspended)" : "");
@@ -3129,6 +3139,17 @@ static uint32_t sys_query_information_thread(kernel *k)
 
     (void)k;
     if (i < 0) return STATUS_INVALID_HANDLE;
+    if (arg(1) == 12) {                                                  // ThreadAmILastThread: ULONG, 1 when no other thread of the process lives
+        int others = 0;
+
+        if (arg(3) < 4) return 0xC0000004u;
+        if (!in_guest(buf, 4)) return STATUS_ACCESS_VIOLATION;
+        for (int j = 0; j < MAX_THREADS; j++)
+            if (j != i && thr[j].proc == thr[i].proc && thr[j].state != TS_DEAD && thr[j].state != TS_FREE) others = 1;
+        wr32(buf, !others);
+        if (arg(4) && in_guest(arg(4), 4)) wr32(arg(4), 4);
+        return STATUS_SUCCESS;
+    }
     if (arg(1) == 0x14) {                                                // ThreadIsTerminated: ULONG
         if (arg(3) < 4) return 0xC0000004u;
         if (!in_guest(buf, 4)) return STATUS_ACCESS_VIOLATION;
@@ -3748,6 +3769,17 @@ static uint32_t alpc_accept(object *cp, uint32_t outh, uint32_t pctx, uint32_t r
         }
     } else {
         fprintf(stderr, "nt-boot: ALPC refused connection %u\n", id);
+        if (K.trace) {
+            char b[160];
+            uint32_t fp = K.cpu.r[11];
+
+            fprintf(stderr, "    refused by: %s\n", symbolize(K.cpu.r[14], b, sizeof b));
+            for (int d = 0; d < 12 && in_guest(fp, 8) && (fp & 3) == 0; d++) {
+                fprintf(stderr, "      %s\n", symbolize(rd32(fp + 4), b, sizeof b));
+                if (rd32(fp) <= fp) break;
+                fp = rd32(fp);
+            }
+        }
         if (ci >= 0) wake(ci, 0xC0000041u);                              // STATUS_PORT_CONNECTION_REFUSED
     }
     return STATUS_SUCCESS;
@@ -3758,6 +3790,9 @@ static uint32_t sys_alpc_accept_connect_port(kernel *k)
     (void)k;
     return alpc_accept(ob_from_handle(arg(1)), arg(0), arg(5), arg(6), (int)(arg(8) & 0xff));
 }
+
+static uint32_t rd32_buf(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
+static void wr32_buf(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
 
 static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t send, uint32_t recv, uint32_t lenp, uint32_t attrs, uint32_t timeout);
 
@@ -3891,6 +3926,20 @@ static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t
             wr32(send + 0x10, m.id);
             if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
             alpc_post(ap[po].peer, &m);
+            if (also_ti >= 0 && !also_msgid && m.len >= 28 && rd32_buf(m.data) == 3) {
+                // smss tells csrss about the process it just created (SbCreateProcess: process and thread handle, client id, entry
+                // point, image information). The -a program was created behind smss's back: send the same message for it, copied
+                // with its own handles and ids, then let it run. csrss's answer to it is dropped.
+                amsg m2 = m;
+
+                wr32_buf(m2.data + 12, also_ph); wr32_buf(m2.data + 16, also_th);
+                wr32_buf(m2.data + 20, also_pid); wr32_buf(m2.data + 24, also_tid);
+                wr32_buf(m2.data + 28, also_entry);
+                m2.id = ++alpc_msgid;
+                also_msgid = m2.id;
+                alpc_post(ap[po].peer, &m2);
+                fprintf(stderr, "nt-boot: -a: SbCreateProcess for process %#x sent to csrss; its thread starts when csrss answers\n", also_pid);
+            }
             if (flags & ALPC_SYNC_REQUEST) {
                 alpc_pend_add(m.id, po);                                 // the reply comes back by message id
                 t->deadline = deadline_from(timeout);
@@ -3904,7 +3953,13 @@ static uint32_t alpc_send_wait_receive(uint32_t handle, uint32_t flags, uint32_t
             m.type = ALPC_REPLY;
             alpc_pend_take(m.id);
             if (ap[po].peer < 0) return STATUS_INVALID_HANDLE;
-            alpc_post(ap[po].peer, &m);
+            if (m.id && m.id == also_msgid) {                             // the answer to the -a SbCreateProcess: nobody waits for it
+                also_msgid = 0;
+                if (also_ti >= 0 && thr[also_ti].state == TS_SUSPENDED) thr[also_ti].state = TS_READY;
+                fprintf(stderr, "nt-boot: -a: csrss answered SbCreateProcess (status %#x), process %#x runs\n", rd32_buf(m.data + 4), also_pid);
+                also_ti = -1;
+            }
+            else alpc_post(ap[po].peer, &m);
         } else if (ap[po].kind == 1) {                                   // reply sent on the connection port handle
             int ci = alpc_pend_take(m.id);
 
