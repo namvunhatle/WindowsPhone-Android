@@ -501,6 +501,8 @@ static object *ob_from_handle(uint32_t h)
     return slot < 0 ? NULL : &objs[handle_obj[slot] - 1];
 }
 
+static int thread_object_of(int i);
+static int cur_thread(void);
 static int process_of_handle(uint32_t h);   // defined with NtQueryInformationProcess: a process object or this process
 static void process_terminate(int pi, uint32_t status);   // threads section: every thread of the process dies
 
@@ -1680,9 +1682,21 @@ static uint32_t sys_query_directory_object(kernel *k)
 // NtDuplicateObject(source process, source handle, target process, target handle *, access, attributes, options): this process only.
 static uint32_t sys_duplicate_object(kernel *k)
 {
-    int slot = handle_slot(arg(1)), o;
+    int slot = arg(1) == 0xffffffffu || arg(1) == 0xfffffffeu ? -2 : handle_slot(arg(1)), o;
 
     (void)k;
+    if (slot == -2) {                                   // pseudo handles: -1 is the process, -2 the calling thread (as a real handle)
+        int pi = process_of_handle(arg(0));
+
+        o = arg(1) == 0xffffffffu ? (pi >= 0 ? procs[pi].obj : -1) : thread_object_of(cur_thread());
+        if (o < 0) return STATUS_INVALID_HANDLE;
+        if (arg(3)) {
+            uint32_t st = put_handle(arg(3), o);
+
+            if (st) return st;
+        }
+        return STATUS_SUCCESS;
+    }
     if (slot < 0) return STATUS_INVALID_HANDLE;
     o = handle_obj[slot] - 1;
     if (arg(3)) {
@@ -2175,6 +2189,15 @@ static uint32_t sys_query_information_token(kernel *k)
         wr32(buf + 4, 0);
         memcpy(K.cpu.mem + buf + 8, system_sid, sizeof system_sid);
         if (ret && in_guest(ret, 4)) wr32(ret, 20);
+        return STATUS_SUCCESS;
+    }
+    if (cls == 12 || cls == 15 || cls == 18 || cls == 20 || cls == 24 || cls == 29) { // one ULONG: session id, sandbox inert, elevation type,
+        if (len < 4 || !in_guest(buf, 4)) {                                              // elevation, virtualization allowed, is AppContainer
+            if (ret && in_guest(ret, 4)) wr32(ret, 4);
+            return 0xC0000023u;
+        }
+        wr32(buf, cls == 20 ? 1 : 0);                                    // the SYSTEM token is elevated; the rest are 0
+        if (ret && in_guest(ret, 4)) wr32(ret, 4);
         return STATUS_SUCCESS;
     }
     if (cls != 10) return STATUS_INVALID_INFO_CLASS;                     // TokenStatistics
@@ -2908,6 +2931,7 @@ static int thread_create(int pi, uint32_t start, uint32_t param, uint32_t stack_
 
 static uint32_t thread_id_of(int i) { return thr[i].tid; }
 static int thread_object_of(int i) { return thr[i].obj; }
+static int cur_thread(void) { return cur; }
 
 // Creation failed after the thread was built: drop every thread that points at that process.
 static void process_threads_forget(int pi)
@@ -3904,6 +3928,7 @@ static const svc_impl impls[] = {
     { "NtCreateDirectoryObject", sys_create_directory_object },
     { "NtCreateSymbolicLinkObject", sys_create_symbolic_link_object },
     { "NtAlpcCreatePort", sys_alpc_create_port },
+    { "NtRegisterThreadTerminatePort", sys_ok },   // csrss asks for a message when a thread ends: nobody is told
     { "NtQuerySecurityObject", sys_query_security_object },
     { "NtQuerySystemTime", sys_query_system_time },
     { "NtQueryDebugFilterState", sys_query_debug_filter_state },
